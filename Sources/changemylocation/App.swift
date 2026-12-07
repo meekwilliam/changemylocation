@@ -60,7 +60,7 @@ extension MKMultiPoint {
     }
 }
 
-enum Mode: Hashable { case spot, route, wander }
+enum Mode: Hashable { case spot, route, draw, wander }
 
 /// how far wander strays from its spot, the engine's WANDER_RADIUS_METRES
 let wanderRadius: CLLocationDistance = 40
@@ -455,6 +455,28 @@ func describe(_ item: MKMapItem) -> String {
 // MARK: - views
 
 /// the phone on the map, like maps' own blue dot
+/// the stroke under the pointer while drawing, in screen points
+@Observable final class Sketch {
+    var points: [CGPoint] = []
+
+    func add(from start: CGPoint, to point: CGPoint) {
+        if points.isEmpty { points = [start] }
+        // a point every couple of pixels is smooth enough, the engine thins it to 5 m steps anyway
+        if let last = points.last, hypot(point.x - last.x, point.y - last.y) >= 2 { points.append(point) }
+    }
+}
+
+/// draws the stroke straight onto the screen as it goes, only this view redraws while dragging
+struct SketchLine: View {
+    let sketch: Sketch
+
+    var body: some View {
+        Path { $0.addLines(sketch.points) }
+            .stroke(.blue, style: StrokeStyle(lineWidth: 6, lineCap: .round, lineJoin: .round))
+            .allowsHitTesting(false)
+    }
+}
+
 struct PhoneDot: View {
     var active: Bool
     @State private var pulse = false
@@ -515,6 +537,12 @@ struct ContentView: View {
     @State private var stopSearching = false
     @FocusState private var stopFocused: Bool
     @AppStorage("askedForStar") private var askedForStar = false
+    /// a path drawn by hand, one list per drag or click, each carrying on from the last
+    @State private var strokes: [[CLLocationCoordinate2D]] = []
+    /// on, dragging the map draws, off, it moves the map as usual
+    @State private var penDown = true
+    /// the stroke being drawn right now, on screen, kept apart so the map isn't redrawn on every move
+    @State private var sketch = Sketch()
     @State private var askingForStar = false
 
     private var phone: Phone? { manager.selectedPhone }
@@ -525,6 +553,7 @@ struct ContentView: View {
     /// how fast the phone will travel, the slider's pick or the pace apple expects
     private var speed: Double {
         if let customSpeed { return customSpeed }
+        if mode == .draw { return travel.usualSpeed }
         let time = legs.reduce(0) { $0 + $1.expectedTravelTime }
         return time > 0 && distance > 0 ? distance / time : travel.usualSpeed
     }
@@ -532,7 +561,8 @@ struct ContentView: View {
     var body: some View {
         ZStack {
             MapReader { proxy in
-                Map(position: $camera) {
+                // while drawing a drag draws instead of moving the map, zooming still works
+                Map(position: $camera, interactionModes: mode == .draw && penDown ? [.zoom, .rotate, .pitch] : .all) {
                     if mode == .route {
                         ForEach(legs.indices, id: \.self) { i in
                             MapPolyline(legs[i].polyline).stroke(.blue, lineWidth: 6)
@@ -547,6 +577,16 @@ struct ContentView: View {
                                     Marker("Stop \(i)", monogram: Text("\(i)"), coordinate: stop.coordinate).tint(.orange)
                                 }
                             }
+                        }
+                    } else if mode == .draw {
+                        if path.count > 1 {
+                            MapPolyline(coordinates: path).stroke(.blue, style: StrokeStyle(lineWidth: 6, lineCap: .round, lineJoin: .round))
+                        }
+                        if let first = path.first {
+                            Marker("Start", systemImage: travel.icon, coordinate: first).tint(.green)
+                        }
+                        if path.count > 1, let last = path.last {
+                            Marker("End", systemImage: "flag.fill", coordinate: last).tint(.red)
                         }
                     } else {
                         ForEach(manager.phones) { p in
@@ -576,8 +616,24 @@ struct ContentView: View {
                 .mapStyle(.standard(elevation: .realistic))
                 .mapControls { MapCompass(); MapZoomStepper(); MapScaleView() }
                 .onTapGesture { point in
-                    if let c = proxy.convert(point, from: .local) { pick(c) }
+                    guard let c = proxy.convert(point, from: .local) else { return }
+                    // a click while drawing adds a straight bit to the path
+                    if mode == .draw {
+                        if penDown { strokes.append([c]) }
+                    } else {
+                        pick(c)
+                    }
                 }
+                .overlay { SketchLine(sketch: sketch) }
+                .simultaneousGesture(DragGesture(minimumDistance: 3)
+                    .onChanged { drag in sketch.add(from: drag.startLocation, to: drag.location) }
+                    .onEnded { _ in
+                        // onto the map once the drag is done, rounding off the shaky bits
+                        let stroke = sketch.points.compactMap { proxy.convert($0, from: .local) }
+                        sketch.points = []
+                        if !stroke.isEmpty { strokes.append(smoothed(stroke)) }
+                    },
+                    including: mode == .draw && penDown ? .all : .subviews)
                 // swiftui's context menu doesn't report where it was opened, so track the pointer instead
                 .onContinuousHover { phase in
                     if case .active(let point) = phase { pointer = point }
@@ -892,12 +948,13 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 16) {
             segmented($mode, [(.spot, "Spot", "mappin"),
                               (.route, "Route", "point.topleft.down.to.point.bottomright.curvepath"),
+                              (.draw, "Draw", "scribble"),
                               (.wander, "Wander", "figure.walk.motion")])
             routeBody
                 .opacity(mode == .route ? 1 : 0)
                 .allowsHitTesting(mode == .route)
                 .overlay(alignment: .top) {
-                    if mode != .route { spotBody }
+                    if mode == .draw { drawBody } else if mode != .route { spotBody }
                 }
         }
         .padding(18)
@@ -1077,6 +1134,98 @@ struct ContentView: View {
         }
     }
 
+    private var drawBody: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 14) {
+                ZStack {
+                    Circle().fill(.blue.gradient)
+                    Image(systemName: "scribble")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+                .frame(width: 46, height: 46)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(path.count > 1 ? "Your path" : "Draw a path")
+                        .font(.system(size: 19, weight: .bold, design: .rounded))
+                    if path.count > 1 {
+                        Text(summary)
+                            .font(.system(size: 13, design: .rounded))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+
+            HStack(spacing: 8) {
+                segmented($penDown, [(true, "Draw", "pencil.tip"), (false, "Move Map", "hand.draw")])
+                Button {
+                    strokes.removeLast()
+                } label: {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.system(size: 13, weight: .semibold))
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.glass)
+                .buttonBorderShape(.circle)
+                .help("Undo the last bit you drew")
+                .disabled(strokes.isEmpty)
+                Button {
+                    strokes = []
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 13, weight: .semibold))
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.glass)
+                .buttonBorderShape(.circle)
+                .help("Clear the path and start again")
+                .disabled(strokes.isEmpty)
+            }
+
+            segmented($travel, [(.walk, "Walk", Travel.walk.icon), (.drive, "Drive", Travel.drive.icon)])
+
+            speedRow
+
+            Spacer(minLength: 0)
+
+            HStack(spacing: 10) {
+                Button(action: startPath) {
+                    HStack(spacing: 8) {
+                        if phone?.busy == true {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "play.fill")
+                        }
+                        Text("Start Path")
+                    }
+                    .font(.system(size: 15, weight: .semibold, design: .rounded))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                }
+                .buttonStyle(.glassProminent)
+                .buttonBorderShape(.capsule)
+                .controlSize(.large)
+                .tint(.blue)
+                .disabled(path.count < 2 || !canAct)
+
+                pauseButton
+
+                Button(action: reset) {
+                    Image(systemName: "arrow.counterclockwise")
+                        .font(.system(size: 16, weight: .semibold))
+                        .frame(width: 30, height: 30)
+                }
+                .buttonStyle(.glass)
+                .buttonBorderShape(.circle)
+                .controlSize(.large)
+                .help("Stop and reset to real GPS")
+                .disabled(!canAct)
+            }
+        }
+    }
+
     private func stopRow(_ i: Int) -> some View {
         let place = stops[i]
         let active = editing == i
@@ -1192,6 +1341,7 @@ struct ContentView: View {
         Locale.current.measurementSystem == .us ? ("mph", 2.23694, 200) : ("km/h", 3.6, 300)
 
     private var summary: String {
+        let distance = mode == .draw ? pathLength : distance
         let length = Measurement(value: distance, unit: UnitLength.meters)
             .formatted(.measurement(width: .abbreviated, usage: .road))
         let time = Duration.seconds(max(60, distance / speed))
@@ -1267,6 +1417,8 @@ struct ContentView: View {
 
     /// a picked or searched place goes to the spot, or to the stop being edited
     private func put(_ place: Place) {
+        // searching while drawing only moves the map there, the path is drawn by hand
+        if mode == .draw { return }
         guard mode == .route else { return setCurrent(place) }
         let i = min(editing, stops.count - 1)
         stops[i] = place
@@ -1351,6 +1503,44 @@ struct ContentView: View {
         Task {
             if await phone.travel(points, speed: speed, seconds: distance / speed, to: destination.coordinate) {
                 phone.selected = destination
+                askForStarOnce()
+            }
+        }
+    }
+
+    /// the drawn path in one piece, each stroke carries on from where the last one ended
+    private var path: [CLLocationCoordinate2D] { strokes.flatMap { $0 } }
+
+    private var pathLength: CLLocationDistance {
+        zip(path, path.dropFirst()).reduce(0) {
+            $0 + CLLocation(latitude: $1.0.latitude, longitude: $1.0.longitude)
+                .distance(from: CLLocation(latitude: $1.1.latitude, longitude: $1.1.longitude))
+        }
+    }
+
+    /// rounds off the corners of a hand-drawn stroke so the phone glides along it, the ends stay put
+    private func smoothed(_ points: [CLLocationCoordinate2D]) -> [CLLocationCoordinate2D] {
+        guard points.count > 2 else { return points }
+        var line = points
+        // chaikin's corner cutting, two passes is smooth without drifting far from what was drawn
+        for _ in 0..<2 {
+            var next = [line[0]]
+            for (a, b) in zip(line, line.dropFirst()) {
+                next.append(CLLocationCoordinate2D(latitude: a.latitude * 0.75 + b.latitude * 0.25, longitude: a.longitude * 0.75 + b.longitude * 0.25))
+                next.append(CLLocationCoordinate2D(latitude: a.latitude * 0.25 + b.latitude * 0.75, longitude: a.longitude * 0.25 + b.longitude * 0.75))
+            }
+            next.append(line[line.count - 1])
+            line = next
+        }
+        return line
+    }
+
+    private func startPath() {
+        guard let phone, path.count > 1, let end = path.last else { return }
+        let points = path, speed = speed, seconds = pathLength / speed
+        Task {
+            if await phone.travel(points, speed: speed, seconds: seconds, to: end) {
+                phone.selected = Place(name: "End of Path", subtitle: "", coordinate: end)
                 askForStarOnce()
             }
         }

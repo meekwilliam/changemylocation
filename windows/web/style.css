@@ -198,8 +198,16 @@ button:disabled { opacity: 0.4; cursor: default; }
 .end-text b { font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .end-text b.unset { color: var(--faint); font-weight: 500; }
 #travel { margin: 12px 0 0; }
+#draw-tools { display: flex; align-items: center; gap: 8px; }
+#draw-tools[hidden] { display: none; }
+#pen { flex: 1; margin: 0; }
+.round.small { width: 34px; height: 34px; }
+.round.small .icon { width: 16px; height: 16px; }
+.round:disabled { opacity: 0.45; cursor: default; }
+#map.drawing { cursor: crosshair; }
 #route-info { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 13px; margin-top: 12px; min-height: 18px; }
 #route-info.problem { color: var(--warn); }
+#route-info[hidden] { display: none; }
 
 #menu {
   position: fixed; z-index: 2000; min-width: 220px; padding: 6px; border-radius: 14px; background: var(--glass-strong);

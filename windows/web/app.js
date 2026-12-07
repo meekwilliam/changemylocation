@@ -47,6 +47,12 @@ let stopsDrawn = "";
 let customSpeed = null;
 // the start and destination included, the routing server takes only so many
 const MAX_STOPS = 8;
+// draw mode, a path drawn by hand, one list per drag or click, each carrying on from the last
+let strokes = [];
+let penDown = true;
+// the pointer position when the last point went down, null when not drawing
+let lastDrawn = null;
+const drawLine = L.polyline([], { color: "#0a7aff", weight: 6, opacity: 0.9, lineCap: "round", lineJoin: "round" });
 const routeLine = L.polyline([], { color: "#0a7aff", weight: 6, opacity: 0.9, lineCap: "round", lineJoin: "round" });
 const stopMarkers = L.layerGroup();
 const endStyle = (fill) => ({ radius: 8, color: "#ffffff", weight: 3, fillColor: fill, fillOpacity: 1 });
@@ -192,15 +198,23 @@ function renderPause(p) {
 // how fast the phone will travel, the slider's pick or the route's own pace
 function speed() {
   if (customSpeed) return customSpeed;
+  if (mode === "draw") return USUAL_SPEED[travel];
   return route && route.duration > 0 && route.distance > 0 ? route.distance / route.duration : USUAL_SPEED[travel];
 }
 
 function renderRoute(p) {
+  const drawing = mode === "draw";
   const on = mode === "route";
+  // the right-click menu switches modes straight, so the pen follows here rather than in setMode
+  usePen();
   for (const b of $("modes").children) b.classList.toggle("on", b.dataset.mode === mode);
   for (const b of $("travel").children) b.classList.toggle("on", b.dataset.travel === travel);
-  $("spot-view").hidden = on;
-  $("route-view").hidden = !on;
+  for (const b of $("pen").children) b.classList.toggle("on", (b.dataset.pen === "on") === penDown);
+  $("spot-view").hidden = on || drawing;
+  $("route-view").hidden = !(on || drawing);
+  $("route-stops").hidden = drawing;
+  $("draw-tools").hidden = !drawing;
+  $("undo").disabled = $("clear-path").disabled = !strokes.length;
   renderStops();
   const shown = Math.max(1, Math.round(speed() * SPEED_UNIT.factor));
   $("speed").value = Math.round(1000 * Math.log(shown) / Math.log(SPEED_UNIT.top));
@@ -208,19 +222,31 @@ function renderRoute(p) {
   $("speed-auto").classList.toggle("off", !customSpeed);
   const info = $("route-info");
   info.classList.toggle("problem", !!routeProblem);
-  const [infoIcon, infoText] = routing ? ["route", "Finding a route…"]
+  const drawn = path();
+  const [infoIcon, infoText] = drawing
+    ? drawn.length > 1 ? [travel, `${distanceText(pathLength(drawn))} · ${timeText(pathLength(drawn) / speed())} ${travel === "walk" ? "walking" : "driving"}`]
+      : ["draw", ""]
+    : routing ? ["route", "Finding a route…"]
     : routeProblem ? ["alert", routeProblem]
     : route ? [travel, `${distanceText(route.distance)} · ${timeText(route.distance / speed())} ${travel === "walk" ? "walking" : "driving"}`]
     : ["pin", "Click the map or search to pick each stop."];
   info.innerHTML = icon(infoIcon === "drive" ? "car" : infoIcon) + "<span></span>";
   info.lastChild.textContent = infoText;
-  $("go").disabled = busy || routing || !p || !route;
-  $("go-text").textContent = busy ? "Working…" : "Start Route";
+  // nothing to say until a path is drawn
+  info.hidden = !infoText;
+  $("go").disabled = busy || !p || (drawing ? drawn.length < 2 : routing || !route);
+  $("go-text").textContent = busy ? "Working…" : drawing ? "Start Path" : "Start Route";
   $("route-reset").disabled = busy || !p;
   if (on && route) routeLine.setLatLngs(route.points).addTo(map);
   else routeLine.remove();
+  if (drawing && drawn.length > 1) drawLine.setLatLngs(drawn).addTo(map);
+  else drawLine.remove();
   stopMarkers.clearLayers();
-  if (on) {
+  if (drawing) {
+    if (drawn.length) stopMarkers.addLayer(L.circleMarker(drawn[0], endStyle("#22a55b")));
+    if (drawn.length > 1) stopMarkers.addLayer(L.circleMarker(drawn[drawn.length - 1], endStyle("#e5484d")));
+    stopMarkers.addTo(map);
+  } else if (on) {
     stops.forEach((s, i) => {
       if (!s) return;
       const last = i === stops.length - 1;
@@ -425,6 +451,73 @@ async function startRoute() {
   if (ok) askForStarOnce();
 }
 
+// the drawn path in one piece, each stroke carries on from where the last one ended
+const path = () => strokes.flat();
+const pathLength = (pts) => pts.slice(1).reduce((sum, pt, i) => sum + metres(pts[i], pt), 0);
+
+// while drawing, drags draw instead of moving the map
+function usePen() {
+  const on = mode === "draw" && penDown;
+  for (const h of [map.dragging, map.doubleClickZoom, map.boxZoom]) on ? h.disable() : h.enable();
+  map.getContainer().classList.toggle("drawing", on);
+}
+
+map.on("mousedown", (e) => {
+  if (mode !== "draw" || !penDown || e.originalEvent.button !== 0) return;
+  const { lat, lng } = e.latlng.wrap();
+  strokes.push([[lat, lng]]);
+  lastDrawn = e.containerPoint;
+  render();
+});
+map.on("mousemove", (e) => {
+  // a point every few pixels is smooth enough, the engine thins it to 5 m steps anyway
+  if (!lastDrawn || e.containerPoint.distanceTo(lastDrawn) < 3) return;
+  const { lat, lng } = e.latlng.wrap();
+  strokes[strokes.length - 1].push([lat, lng]);
+  lastDrawn = e.containerPoint;
+  drawLine.setLatLngs(path());
+  if (path().length === 2) render();
+});
+document.addEventListener("mouseup", () => {
+  if (!lastDrawn) return;
+  lastDrawn = null;
+  strokes[strokes.length - 1] = smoothed(strokes[strokes.length - 1]);
+  render();
+});
+
+// rounds off the corners of a hand-drawn stroke so the phone glides along it, the ends stay put
+// chaikin's corner cutting, two passes is smooth without drifting far from what was drawn
+function smoothed(points) {
+  let line = points;
+  for (let pass = 0; pass < 2 && line.length > 2; pass++) {
+    const next = [line[0]];
+    for (let i = 0; i < line.length - 1; i++) {
+      const [a, b] = [line[i], line[i + 1]];
+      next.push([a[0] * 0.75 + b[0] * 0.25, a[1] * 0.75 + b[1] * 0.25], [a[0] * 0.25 + b[0] * 0.75, a[1] * 0.25 + b[1] * 0.75]);
+    }
+    next.push(line[line.length - 1]);
+    line = next;
+  }
+  return line;
+}
+
+async function startPath() {
+  const p = phone(), points = path();
+  if (!p || points.length < 2) return;
+  const pace = speed();
+  const arrival = new Date(Date.now() + (pathLength(points) / pace) * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  const [lat, lon] = points[points.length - 1];
+  const ok = await act(async () => {
+    const r = await api().start_route(p.udid, points, pace, "End of path");
+    if (r.ok) {
+      picked[p.udid] = { lat, lon, name: "End of path", subtitle: "" };
+      r.message = `On the way, arriving around ${arrival}`;
+    }
+    return r;
+  });
+  if (ok) askForStarOnce();
+}
+
 function select(udid) {
   selectedId = udid;
   const spot = picked[udid];
@@ -442,6 +535,8 @@ function goTo(lat, lon, name, subtitle) {
 }
 
 async function pick(lat, lon, name, subtitle) {
+  // searching while drawing only moves the map there, the path is drawn by hand
+  if (mode === "draw") return;
   if (mode === "route") return pickStop(lat, lon, name, subtitle);
   // close enough in to see the small area it wanders
   if (mode === "wander" && map.getZoom() < 16) map.flyTo([lat, lon], 17);
@@ -622,7 +717,16 @@ async function resetLocation() {
 
 $("set").onclick = () => (mode === "wander" ? wanderAround() : setLocation());
 $("reset").onclick = resetLocation;
-$("go").onclick = startRoute;
+$("go").onclick = () => (mode === "draw" ? startPath() : startRoute());
+$("pen").onclick = (e) => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  penDown = b.dataset.pen === "on";
+  usePen();
+  render();
+};
+$("undo").onclick = () => { strokes.pop(); render(); };
+$("clear-path").onclick = () => { strokes = []; render(); };
 $("route-reset").onclick = resetLocation;
 $("pause").onclick = pauseOrResume;
 $("route-pause").onclick = pauseOrResume;
