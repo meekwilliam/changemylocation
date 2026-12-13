@@ -9,7 +9,6 @@
 </p>
 
 [![Latest release](https://img.shields.io/github/v/release/meekwilliam/changemylocation)](https://github.com/meekwilliam/changemylocation/releases/latest)
-[![Downloads](https://img.shields.io/github/downloads/meekwilliam/changemylocation/total)](https://github.com/meekwilliam/changemylocation/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows-lightgrey)
 ![iOS](https://img.shields.io/badge/iOS-17%2B-lightgrey)
