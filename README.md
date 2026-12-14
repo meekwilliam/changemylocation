@@ -5,7 +5,7 @@
 <p>
   <a href="https://github.com/meekwilliam/changemylocation/releases/latest/download/changemylocation.zip"><img alt="Download for macOS" src="https://img.shields.io/badge/Download_for-macOS-1f6feb?style=for-the-badge"></a>
   &nbsp;
-  <a href="https://github.com/meekwilliam/changemylocation/releases/latest/download/changemylocation.exe"><img alt="Download for Windows (beta)" src="https://img.shields.io/badge/Download_for-Windows_(beta)-1f6feb?style=for-the-badge"></a>
+  <a href="https://github.com/meekwilliam/changemylocation/releases/latest/download/changemylocation.exe"><img alt="Download for Windows" src="https://img.shields.io/badge/Download_for-Windows-1f6feb?style=for-the-badge"></a>
 </p>
 
 [![Latest release](https://img.shields.io/github/v/release/meekwilliam/changemylocation)](https://github.com/meekwilliam/changemylocation/releases/latest)
@@ -41,7 +41,7 @@
 - **Works over a USB cable or Wi-Fi.**
 - **Works on several iPhones at once.**
 - **Updates itself on the Mac.** New versions install with one click.
-- **macOS and Windows (beta).** Free and open source.
+- **macOS and Windows.** Free and open source.
 
 ## How it compares
 
@@ -55,7 +55,7 @@
 
 ## Requirements
 
-| | macOS | Windows (beta) |
+| | macOS | Windows |
 |---|---|---|
 | Computer | macOS 26 or later | Windows 10 or 11 |
 | Extra software | None | [**Apple Devices**](https://apps.microsoft.com/detail/9np83lwlpz9k) from the Microsoft Store, or [iTunes](https://apps.microsoft.com/detail/9pb2mz1zmb1s) |
@@ -71,7 +71,7 @@ changemylocation is tested on iOS 27.
 xattr -dr com.apple.quarantine /Applications/changemylocation.app
 ```
 
-**Windows (beta):** First install [**Apple Devices**](https://apps.microsoft.com/detail/9np83lwlpz9k) from the Microsoft Store, which gives Windows the iPhone driver. Then [download `changemylocation.exe`](https://github.com/meekwilliam/changemylocation/releases/latest/download/changemylocation.exe) and run it. SmartScreen may warn that it's unrecognized, because it isn't code-signed. Choose **More info › Run anyway**.
+**Windows:** First install [**Apple Devices**](https://apps.microsoft.com/detail/9np83lwlpz9k) from the Microsoft Store, which gives Windows the iPhone driver. Then [download `changemylocation.exe`](https://github.com/meekwilliam/changemylocation/releases/latest/download/changemylocation.exe) and run it. SmartScreen may warn that it's unrecognized, because it isn't code-signed. Choose **More info › Run anyway**.
 
 **Check a download (optional):** every release is built by GitHub Actions from this repo's code, so you can confirm a file came from here. Each release lists SHA-256 checksums in `SHA256SUMS.txt`, and with the [GitHub CLI](https://cli.github.com) you can check the signed build record:
 
