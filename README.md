@@ -1,6 +1,6 @@
 # changemylocation: iPhone location simulator for Mac and Windows
 
-**Set a simulated GPS location on your own iPhone, for free.** You don't need a jailbreak or an app on the phone, and once the location is set, the iPhone **keeps it on its own**, even after you unplug it, lock it, or close your computer. Works with **iOS 17, 18, 26 and 27**.
+**Set a simulated GPS location on your own iPhone, for free.** You don't need a jailbreak or an app on the phone, and once the location is set, the iPhone **keeps it on its own**, even after you unplug it, lock it, or close your computer. Works with **iOS 17, 18, 26 and 27**. It can also move: follow a route along real roads, trace a path you draw, or wander around a spot.
 
 <p>
   <a href="https://github.com/meekwilliam/changemylocation/releases/latest/download/changemylocation.zip"><img alt="Download for macOS" src="https://img.shields.io/badge/Download_for-macOS-1f6feb?style=for-the-badge"></a>
@@ -36,11 +36,15 @@
 
 - **Change your iPhone's GPS location** to anywhere: search an address or place, click the map, or paste coordinates (`lat, lon`).
 - **Holds the location without staying connected.** The iPhone runs the simulation itself, you can unplug it, lock it, and take it off Wi-Fi.
+- **Routes.** Pick a start and a destination, add up to six stops, and the iPhone travels there along real roads, walking or driving.
+- **Draw your own path.** Sketch any line on the map and the iPhone follows it, down a trail, around a park, or anywhere a route won't go.
+- **Wander.** The iPhone slowly walks around a spot, staying within about 40 m, for hours.
+- **Speed and pause.** Set routes and drawn paths from a slow walk to a fast drive, and pause or resume any movement.
 - **No jailbreak, and nothing to install on the iPhone.**
 - **iOS 17 and later**, including iOS 18, iOS 26 and iOS 27.
 - **Works over a USB cable or Wi-Fi.**
 - **Works on several iPhones at once.**
-- **Updates itself on the Mac.** New versions install with one click.
+- **Updates itself** on Mac and Windows.
 - **macOS and Windows.** Free and open source.
 
 ## How it compares
@@ -94,6 +98,14 @@ Both apps update themselves. On a Mac you can also use **changemylocation › Ch
 1. Search for a place, click the map, or paste coordinates. 
 2. Press **Set Location**. When it says the iPhone holds the location on its own, you can disconnect.
 3. To go back to your real location, press **Reset** (↺). The phone has to be reachable for this, by cable or on the same Wi-Fi. Restarting the iPhone also resets it.
+
+**To make it move,** pick a tab:
+
+- **Route:** choose where to start and where to go, pick **Walk** or **Drive**, then press **Start Route**.
+- **Draw:** drag on the map to sketch a path, then press **Start Path**.
+- **Wander:** pick a spot, then press **Start Wandering**.
+
+The iPhone moves on its own, so you can unplug it on the way. It stays at the end of a route or path until you press **Reset** or restart it.
 
 
 ## FAQ
