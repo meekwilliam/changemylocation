@@ -116,6 +116,9 @@ No. changemylocation uses Apple's developer location simulation, the same featur
 **Does the iPhone have to stay connected to the computer?**
 No. Once the location is set, the iPhone holds it by itself. In testing, it held for over 9 hours with the Mac asleep and the iPhone locked on battery, with no interruptions in the phone's own log.
 
+**Can I make it look like I'm moving?**
+Yes. **Route** follows real roads with up to six stops, **Draw** follows any path you sketch, and **Wander** walks slowly around one spot. You can unplug the iPhone and it keeps moving.
+
 **Which iOS versions work?**
 iOS 17 and later. It's tested on iOS 27.
 
