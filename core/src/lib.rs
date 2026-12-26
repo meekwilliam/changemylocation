@@ -19,6 +19,8 @@ use idevice::{
     usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdConnection, UsbmuxdDevice},
 };
 
+pub mod remote;
+
 const LABEL: &str = "changemylocation";
 
 /// idevice's small http client, for apps built on the engine, place search and update checks
@@ -39,6 +41,8 @@ pub enum Error {
     NotFound(String),
     /// something the iphone or apple's servers answered with
     Device(IdeviceError),
+    /// the iphone no longer accepts this computer's pairing for use away from home
+    Refused,
     Other(String),
 }
 
@@ -55,6 +59,7 @@ impl fmt::Display for Error {
             Error::Device(IdeviceError::InvalidHostID) => f.write_str("This iPhone doesn't trust this computer yet. Plug it in, unlock it, and tap Trust."),
             Error::Device(IdeviceError::Timeout) => f.write_str("The iPhone stopped answering. Unlock it, or plug it in."),
             Error::Device(e) => write!(f, "{e}"),
+            Error::Refused => f.write_str("The iPhone doesn't recognize this computer anymore. Plug it in and set up Tailscale again."),
             Error::Other(s) => f.write_str(s),
         }
     }
@@ -80,6 +85,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Link {
     Usb,
     WiFi,
+    /// at its saved address, over tailscale or another private network
+    Away,
 }
 
 #[derive(Debug, Clone)]
@@ -119,11 +126,10 @@ pub async fn phones() -> Result<Vec<Phone>> {
 
 /// hands the spot to the phone, which then holds it on its own until reset or a restart
 pub async fn set_location(udid: &str, latitude: f64, longitude: f64) -> Result<()> {
-    let provider = provider(udid).await?;
     let mut input = plist::Dictionary::new();
     input.insert("latitude".into(), plist::Value::Real(latitude));
     input.insert("longitude".into(), plist::Value::Real(longitude));
-    invoke(&provider, SET, input).await
+    invoke(udid, SET, input).await
 }
 
 /// hands the phone a route to travel at `speed` metres a second, the phone moves along it on its own and stays at
@@ -135,7 +141,6 @@ pub async fn play_route(udid: &str, waypoints: &[(f64, f64)], speed: f64) -> Res
     if !waypoints.iter().all(|&(lat, lon)| lat.abs() <= 90.0 && lon.abs() <= 180.0) {
         return Err(Error::Other("A route point is off the map.".into()));
     }
-    let provider = provider(udid).await?;
     let points = thin(waypoints)
         .iter()
         .map(|&(latitude, longitude)| {
@@ -153,7 +158,7 @@ pub async fn play_route(udid: &str, waypoints: &[(f64, f64)], speed: f64) -> Res
     input.insert("waypoints".into(), plist::Value::Array(points));
     input.insert("speed".into(), plist::Value::Real(speed));
     input.insert("pacing".into(), plist::Value::Dictionary(pacing));
-    invoke(&provider, ROUTE, input).await
+    invoke(udid, ROUTE, input).await
 }
 
 const ROUTE_STEP_METRES: f64 = 5.0;
@@ -241,15 +246,14 @@ fn metres(a: (f64, f64), b: (f64, f64)) -> f64 {
 /// makes the developer mode switch appear in the phone's settings › privacy & security, ios hides it until a
 /// developer tool has connected, which on a mac is normally xcode
 pub async fn reveal_developer_mode(udid: &str) -> Result<()> {
-    let provider = provider(udid).await?;
+    let provider = local_provider(udid).await?;
     let mut amfi = AmfiClient::connect(&provider).await?;
     Ok(amfi.reveal_developer_mode_option_in_ui().await?)
 }
 
-/// back to the real location, the phone has to be reachable by cable or the same wi-fi
+/// back to the real location
 pub async fn clear_location(udid: &str) -> Result<()> {
-    let provider = provider(udid).await?;
-    invoke(&provider, CLEAR, plist::Dictionary::new()).await
+    invoke(udid, CLEAR, plist::Dictionary::new()).await
 }
 
 /// a sleeping phone can leave a connection hanging, give up after a minute so the app never waits forever
@@ -268,7 +272,7 @@ async fn devices() -> Result<Vec<UsbmuxdDevice>> {
 }
 
 /// a connection to the phone through apple's device service, preferring the cable over wi-fi
-async fn provider(udid: &str) -> Result<impl IdeviceProvider> {
+async fn local_provider(udid: &str) -> Result<impl IdeviceProvider> {
     let mut matching: Vec<UsbmuxdDevice> = devices().await?.into_iter().filter(|d| d.udid == udid).collect();
     matching.sort_by_key(|d| !matches!(d.connection_type, Connection::Usb));
     let device = matching.into_iter().next().ok_or_else(|| Error::NotFound(udid.to_string()))?;
@@ -337,7 +341,6 @@ async fn load_developer_tools(provider: &dyn IdeviceProvider) -> Result<bool> {
 
 /// the same through the developer tunnel, for when lockdown couldn't, like over wi-fi
 async fn load_developer_tools_tunneled(
-    provider: &dyn IdeviceProvider,
     adapter: &mut impl RsdProvider,
     handshake: &mut RsdHandshake,
 ) -> Result<()> {
@@ -346,7 +349,11 @@ async fn load_developer_tools_tunneled(
         return Ok(());
     }
     let [image, trust_cache, manifest] = developer_disk_image().await?;
-    let chip_id = chip_id(provider).await?;
+    let chip_id = handshake
+        .properties
+        .get("UniqueChipID")
+        .and_then(plist::Value::as_unsigned_integer)
+        .ok_or_else(|| Error::Other("The iPhone didn't report its chip ID.".into()))?;
     mounter.mount_personalized_rsd(adapter, handshake, image, trust_cache, &manifest, None, chip_id).await?;
     eprintln!("Loaded the developer tools on the iPhone.");
     Ok(())
@@ -392,17 +399,27 @@ pub fn app_dir() -> PathBuf {
 }
 
 /// opens apple's developer tunnel to the phone, makes sure the developer tools are loaded, and calls one location
-/// action on its coredevice location service
-async fn invoke(provider: &dyn IdeviceProvider, action: &str, input: plist::Dictionary) -> Result<()> {
-    let loaded = load_developer_tools(provider).await?;
-    let proxy = CoreDeviceProxy::connect(provider).await?;
-    let rsd_port = proxy.tunnel_info().server_rsd_port;
-    let mut adapter = proxy.create_software_tunnel()?.to_async_handle();
-    let stream = adapter.connect(rsd_port).await?;
-    let mut handshake = RsdHandshake::new(stream).await?;
-    if !loaded {
-        load_developer_tools_tunneled(provider, &mut adapter, &mut handshake).await?;
-    }
+/// action on its coredevice location service, a phone that isn't here is tried at its saved address
+async fn invoke(udid: &str, action: &str, input: plist::Dictionary) -> Result<()> {
+    let (mut adapter, mut handshake) = match local_provider(udid).await {
+        Ok(provider) => {
+            let loaded = load_developer_tools(&provider).await?;
+            let proxy = CoreDeviceProxy::connect(&provider).await?;
+            let rsd_port = proxy.tunnel_info().server_rsd_port;
+            let mut adapter = proxy.create_software_tunnel()?.to_async_handle();
+            let stream = adapter.connect(rsd_port).await?;
+            let mut handshake = RsdHandshake::new(stream).await?;
+            if !loaded {
+                load_developer_tools_tunneled(&mut adapter, &mut handshake).await?;
+            }
+            (adapter, handshake)
+        }
+        Err(not_here) => {
+            let Some((mut adapter, mut handshake)) = remote::connect(udid).await? else { return Err(not_here) };
+            load_developer_tools_tunneled(&mut adapter, &mut handshake).await?;
+            (adapter, handshake)
+        }
+    };
     let mut service = SimulateLocation::connect_rsd(&mut adapter, &mut handshake).await?;
     service.0.invoke_with_plist_action(FEATURE, input, action).await?;
     Ok(())

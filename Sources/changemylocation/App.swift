@@ -139,15 +139,27 @@ final class Manager {
         if !Engine.installed { return "changemylocation is damaged; download it again" }
         guard let phone = selectedPhone else { return "No iPhone found" }
         if !phone.connected { return "Not reachable" }
+        if phone.away { return "Connected over Tailscale" }
         return phone.overCable ? "Connected by cable" : "Connected on Wi-Fi"
+    }
+
+    /// the engine's lines for phones answering over tailscale, looked up less often than the ones here
+    private var awayLines: [Substring] = []
+
+    /// asks the set-up phones for a sign of life, apart from refresh since one that's off takes seconds to give up on
+    func refreshAway() async {
+        awayLines = await Engine.run(["away"]).output.split(separator: "\n")
     }
 
     func refresh() async {
         let r = await Engine.run(["list"])
-        guard r.ok else { return }
+        // without apple's device service a phone can still answer over tailscale
+        guard r.ok || !awayLines.isEmpty else { return }
+        let here = r.output.split(separator: "\n")
+        let away = awayLines.filter { line in !here.contains { $0.prefix { $0 != "\t" } == line.prefix { $0 != "\t" } } }
         var seen: [String] = []
-        // one phone per line, udid, name, usb|wifi, then developer mode as on, off or unknown
-        for line in r.output.split(separator: "\n") {
+        // one phone per line, udid, name, usb|wifi|away, then developer mode as on, off or unknown
+        for line in here + away {
             let fields = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
             guard fields.count >= 3 else { continue }
             seen.append(fields[0])
@@ -159,6 +171,7 @@ final class Manager {
             phone.name = fields[1]
             phone.connected = true
             phone.overCable = fields[2] == "usb"
+            phone.away = fields[2] == "away"
             phone.developerMode = fields.count > 3 ? ["on": true, "off": false][fields[3]] : nil
             if phone.developerMode == false && !phone.revealedDeveloperMode && !phone.revealing {
                 // ios hides the developer mode switch until a developer tool connects, keep trying until the phone takes it, a locked phone refuses
@@ -219,6 +232,12 @@ final class Phone: Identifiable {
     var name: String
     var connected = true
     var overCable = false
+    /// reached over tailscale, so it could be anywhere and this mac's own location says nothing about it
+    var away = false
+    /// the tailscale address it's set up at, the engine keeps its own copy with the key
+    var awayAddress: String? {
+        didSet { UserDefaults.standard.set(awayAddress, forKey: awayKey) }
+    }
     /// whether developer mode is on, when the phone says
     var developerMode: Bool?
     var revealedDeveloperMode = false
@@ -255,6 +274,7 @@ final class Phone: Identifiable {
     private var heldKey: String { "held.\(id)" }
     private var tripKey: String { "trip.\(id)" }
     private var pausedKey: String { "paused.\(id)" }
+    private var awayKey: String { "away.\(id)" }
 
     /// whether the phone is set to this spot or wandering around it, its dot shows the spot then
     func isResting(at c: CLLocationCoordinate2D) -> Bool {
@@ -270,6 +290,7 @@ final class Phone: Identifiable {
     init(id: String, name: String) {
         self.id = id
         self.name = name
+        awayAddress = UserDefaults.standard.string(forKey: awayKey)
         if let saved = UserDefaults.standard.array(forKey: heldKey) as? [Double], saved.count == 2 {
             let c = CLLocationCoordinate2D(latitude: saved[0], longitude: saved[1])
             held = c
@@ -397,6 +418,24 @@ final class Phone: Identifiable {
         } else {
             show("Couldn't reset \(name): \(lastLine(r.messages))", error: true)
         }
+    }
+
+    /// pairs for reaching the phone at its tailscale address, returns what went wrong
+    func setUpAway(at address: String) async -> String? {
+        busy = true
+        defer { busy = false }
+        let r = await Engine.run(["set-up-away", id, address])
+        guard r.ok else {
+            note("couldn't set up tailscale: \(lastLine(r.messages))")
+            return lastLine(r.messages)
+        }
+        awayAddress = address
+        note("set up over tailscale")
+        return nil
+    }
+
+    func forgetAway() async {
+        if await Engine.run(["forget-away", id]).ok { awayAddress = nil }
     }
 
     private static let timestamp: DateFormatter = {
@@ -544,6 +583,7 @@ struct ContentView: View {
     /// the stroke being drawn right now, on screen, kept apart so the map isn't redrawn on every move
     @State private var sketch = Sketch()
     @State private var askingForStar = false
+    @State private var settingUpAway = false
 
     private var phone: Phone? { manager.selectedPhone }
     private var current: Place? { phone?.selected ?? draft }
@@ -606,7 +646,7 @@ struct ContentView: View {
                         }
                     }
                     ForEach(manager.phones) { p in
-                        if let here = p.position(at: now) ?? (p.connected ? mac.coordinate : nil) {
+                        if let here = p.position(at: now) ?? (p.connected && !p.away ? mac.coordinate : nil) {
                             Annotation(p.name, coordinate: here, anchor: .center) {
                                 PhoneDot(active: p.id == manager.selectedID)
                             }
@@ -733,6 +773,12 @@ struct ContentView: View {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(4))
                 await manager.refresh()
+            }
+        }
+        .task {
+            while !Task.isCancelled {
+                await manager.refreshAway()
+                try? await Task.sleep(for: .seconds(20))
             }
         }
         // moves the phones' dots along their routes
@@ -914,6 +960,19 @@ struct ContentView: View {
                 .foregroundStyle(.secondary)
             Text(phone.map { "\($0.name) · \(manager.statusText)" } ?? manager.statusText)
                 .lineLimit(1)
+            if let phone {
+                Button { settingUpAway = true } label: {
+                    Image(systemName: "network")
+                        .foregroundStyle(phone.awayAddress == nil ? Color.secondary : Color.blue)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Use away from home")
+                .accessibilityLabel("Use away from home")
+                .popover(isPresented: $settingUpAway, arrowEdge: .top) {
+                    AwaySetup(phone: phone) { await manager.refreshAway() }
+                }
+            }
         }
         .font(.system(size: 13, weight: .medium, design: .rounded))
         .padding(.horizontal, 16)
@@ -1403,7 +1462,7 @@ struct ContentView: View {
         guard let phone else { return }
         Task {
             await phone.clear()
-            if !phone.holding, let c = mac.coordinate { fly(to: c) }
+            if !phone.holding, !phone.away, let c = mac.coordinate { fly(to: c) }
         }
     }
 
@@ -1616,6 +1675,73 @@ struct ContentView: View {
             guard let request = MKReverseGeocodingRequest(location: CLLocation(latitude: c.latitude, longitude: c.longitude)),
                   let item = try? await request.mapItems.first else { return }
             rename(place, to: Place(name: item.name ?? "Dropped Pin", subtitle: describe(item), coordinate: c))
+        }
+    }
+}
+
+// MARK: - away
+
+/// sets a phone up to be reached over tailscale, once, while it's here
+struct AwaySetup: View {
+    let phone: Phone
+    let changed: () async -> Void
+    @State private var address = ""
+    @State private var working = false
+    @State private var problem: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Use away from home").font(.system(size: 15, weight: .bold, design: .rounded))
+            if let saved = phone.awayAddress {
+                Label("\(phone.name) is set up at \(saved)", systemImage: "checkmark.circle.fill")
+                    .symbolRenderingMode(.multicolor)
+                Text("Keep this Mac on and awake. The iPhone needs Tailscale connected and Wi-Fi, mobile data alone doesn't work.")
+                    .foregroundStyle(.secondary)
+                Button("Remove", role: .destructive) {
+                    Task {
+                        await phone.forgetAway()
+                        await changed()
+                    }
+                }
+            } else {
+                Text("With Tailscale, this Mac can change the iPhone's location while it's on Wi-Fi somewhere else. Mobile data alone doesn't work.")
+                    .foregroundStyle(.secondary)
+                Text("1. Get [Tailscale](https://tailscale.com/download) on this Mac and the iPhone, with the same account.\n2. Connect it on both.\n3. Enter the iPhone's address from the Tailscale app.")
+                HStack {
+                    TextField("100.x.y.z", text: $address)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit(setUp)
+                    Button("Set Up", action: setUp)
+                        .buttonStyle(.borderedProminent)
+                        .disabled(trimmed.isEmpty || working || phone.busy)
+                }
+                if working {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Pairing. Keep the iPhone unlocked.").foregroundStyle(.secondary)
+                    }
+                }
+                if let problem {
+                    Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                }
+            }
+        }
+        .font(.system(size: 13, design: .rounded))
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(18)
+        .frame(width: 340, alignment: .leading)
+    }
+
+    private var trimmed: String { address.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private func setUp() {
+        guard !trimmed.isEmpty, !working, !phone.busy else { return }
+        working = true
+        problem = nil
+        Task {
+            problem = await phone.setUpAway(at: trimmed)
+            working = false
+            await changed()
         }
     }
 }

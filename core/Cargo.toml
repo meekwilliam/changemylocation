@@ -25,8 +25,10 @@ idevice = { version = "=0.1.68", default-features = false, features = [
     "mobile_image_mounter",
     "amfi",
     "tss",
+    "remote_pairing",
 ] }
-tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "fs", "time"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "fs", "time", "net", "process"] }
 plist = "1.10"
+serde = { version = "1", features = ["derive"] }
 dirs = "7"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

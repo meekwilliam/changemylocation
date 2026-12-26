@@ -5,17 +5,20 @@
 //!     changemylocation-cli set <udid> <lat> <lon>   hand the phone a location to hold
 //!     changemylocation-cli clear <udid>             back to the real location
 //!     changemylocation-cli reveal-developer-mode <udid>   show the developer mode switch in the phone's settings
+//!     changemylocation-cli away                     the same for set-up phones answering at their saved address
+//!     changemylocation-cli set-up-away <udid> <ip or name>   pair for reaching the phone there over tailscale
+//!     changemylocation-cli forget-away <udid>       stop reaching it there
 //!     changemylocation-cli route <udid> <speed> <lat,lon> <lat,lon>...   move along waypoints at speed m/s
 //!     changemylocation-cli wander <udid> <lat> <lon>   walk slowly around a small area, prints speed then the points
 
 use std::process::ExitCode;
 
 use changemylocation_core::{
-    Link, Result, WANDER_SPEED, clear_location, phones, play_route, reveal_developer_mode, set_location, wander_route,
+    Link, Phone, WANDER_SPEED, clear_location, phones, play_route, remote, reveal_developer_mode, set_location, wander_route,
     within_a_minute,
 };
 
-const USAGE: &str = "usage: changemylocation-cli list | set <udid> <lat> <lon> | clear <udid> | reveal-developer-mode <udid> | route <udid> <speed> <lat,lon>... | wander <udid> <lat> <lon>";
+const USAGE: &str = "usage: changemylocation-cli list | set <udid> <lat> <lon> | clear <udid> | reveal-developer-mode <udid> | away | set-up-away <udid> <ip or name> | forget-away <udid> | route <udid> <speed> <lat,lon>... | wander <udid> <lat> <lon>";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -27,7 +30,13 @@ async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
-        ["list"] => list().await,
+        ["list"] => phones().await.map(print),
+        ["away"] => {
+            print(remote::phones().await);
+            Ok(())
+        }
+        ["set-up-away", udid, address] => within_a_minute(remote::set_up(udid, address)).await,
+        ["forget-away", udid] => remote::forget(udid),
         ["set", udid, lat, lon] => match (lat.parse(), lon.parse()) {
             (Ok(lat), Ok(lon)) => within_a_minute(set_location(udid, lat, lon)).await,
             _ => return usage(),
@@ -73,9 +82,13 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn list() -> Result<()> {
-    for p in phones().await? {
-        let link = if p.link == Link::Usb { "usb" } else { "wifi" };
+fn print(phones: Vec<Phone>) {
+    for p in phones {
+        let link = match p.link {
+            Link::Usb => "usb",
+            Link::WiFi => "wifi",
+            Link::Away => "away",
+        };
         let devmode = match p.developer_mode {
             Some(true) => "on",
             Some(false) => "off",
@@ -83,7 +96,6 @@ async fn list() -> Result<()> {
         };
         println!("{}\t{}\t{link}\t{devmode}", p.udid, p.name);
     }
-    Ok(())
 }
 
 fn usage() -> ExitCode {
