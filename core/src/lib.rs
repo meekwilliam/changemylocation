@@ -41,6 +41,8 @@ pub enum Error {
     NotFound(String),
     /// something the iphone or apple's servers answered with
     Device(IdeviceError),
+    /// the same with no clearer explanation, and what we were doing at the time, on its own it only says a socket failed
+    During(&'static str, IdeviceError),
     /// the iphone no longer accepts this computer's pairing for use away from home
     Refused,
     Other(String),
@@ -59,6 +61,11 @@ impl fmt::Display for Error {
             Error::Device(IdeviceError::InvalidHostID) => f.write_str("This iPhone doesn't trust this computer yet. Plug it in, unlock it, and tap Trust."),
             Error::Device(IdeviceError::Timeout) => f.write_str("The iPhone stopped answering. Unlock it, or plug it in."),
             Error::Device(e) => write!(f, "{e}"),
+            Error::During(step, e) => {
+                write!(f, "Something went wrong while {step}: {e}")?;
+                // the cause is the useful half, like a closed connection or a timeout
+                std::error::Error::source(e).map_or(Ok(()), |cause| write!(f, " ({cause})"))
+            }
             Error::Refused => f.write_str("The iPhone doesn't recognize this computer anymore. Plug it in and set up Tailscale again."),
             Error::Other(s) => f.write_str(s),
         }
@@ -80,6 +87,26 @@ impl From<std::io::Error> for Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// names the step a device error happened in, unless the error already has its own explanation
+pub(crate) trait During<T> {
+    fn during(self, step: &'static str) -> Result<T>;
+}
+
+impl<T, E: Into<Error>> During<T> for std::result::Result<T, E> {
+    fn during(self, step: &'static str) -> Result<T> {
+        self.map_err(|e| match e.into() {
+            Error::Device(
+                e @ (IdeviceError::DeviceLocked
+                | IdeviceError::DeveloperModeNotEnabled
+                | IdeviceError::InvalidHostID
+                | IdeviceError::Timeout),
+            ) => Error::Device(e),
+            Error::Device(e) => Error::During(step, e),
+            e => e,
+        })
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Link {
@@ -323,19 +350,23 @@ async fn chip_id(provider: &dyn IdeviceProvider) -> Result<u64> {
 /// tcp stack times out on it, and over wi-fi the phone closes lockdown mid-upload, so that case falls back to
 /// `load_developer_tools_tunneled`, returns whether the tools are loaded
 async fn load_developer_tools(provider: &dyn IdeviceProvider) -> Result<bool> {
-    let mut mounter = ImageMounter::connect(provider).await?;
-    if has_developer_tools(&mounter.copy_devices().await?) {
+    let mut mounter = ImageMounter::connect(provider).await.during("opening the developer tools service")?;
+    if has_developer_tools(&mounter.copy_devices().await.during("checking for developer tools")?) {
         return Ok(true);
     }
     let [image, trust_cache, manifest] = developer_disk_image().await?;
-    let chip_id = chip_id(provider).await?;
+    let chip_id = chip_id(provider).await.during("reading the chip ID")?;
     match mounter.mount_personalized(provider, image, trust_cache, &manifest, None, chip_id).await {
         Ok(()) => {
             eprintln!("Loaded the developer tools on the iPhone.");
             Ok(true)
         }
         Err(IdeviceError::DeviceLocked) => Err(IdeviceError::DeviceLocked.into()),
-        Err(_) => Ok(false),
+        Err(e) => {
+            let e = Error::During("loading the developer tools", e);
+            eprintln!("{e}. Trying another way.");
+            Ok(false)
+        }
     }
 }
 
@@ -344,8 +375,8 @@ async fn load_developer_tools_tunneled(
     adapter: &mut impl RsdProvider,
     handshake: &mut RsdHandshake,
 ) -> Result<()> {
-    let mut mounter = ImageMounter::connect_rsd(adapter, handshake).await?;
-    if has_developer_tools(&mounter.copy_devices().await?) {
+    let mut mounter = ImageMounter::connect_rsd(adapter, handshake).await.during("opening the developer tools service in the tunnel")?;
+    if has_developer_tools(&mounter.copy_devices().await.during("checking for developer tools")?) {
         return Ok(());
     }
     let [image, trust_cache, manifest] = developer_disk_image().await?;
@@ -354,7 +385,7 @@ async fn load_developer_tools_tunneled(
         .get("UniqueChipID")
         .and_then(plist::Value::as_unsigned_integer)
         .ok_or_else(|| Error::Other("The iPhone didn't report its chip ID.".into()))?;
-    mounter.mount_personalized_rsd(adapter, handshake, image, trust_cache, &manifest, None, chip_id).await?;
+    mounter.mount_personalized_rsd(adapter, handshake, image, trust_cache, &manifest, None, chip_id).await.during("loading the developer tools through the tunnel")?;
     eprintln!("Loaded the developer tools on the iPhone.");
     Ok(())
 }
@@ -369,7 +400,7 @@ async fn developer_disk_image() -> Result<[Vec<u8>; 3]> {
         let bytes = match tokio::fs::read(&path).await {
             Ok(bytes) if !bytes.is_empty() => bytes,
             _ => {
-                let response = idevice::http::get(format!("{DDI_URL}/{name}")).await?;
+                let response = idevice::http::get(format!("{DDI_URL}/{name}")).await.during("downloading Apple's developer files")?;
                 if response.status != 200 {
                     return Err(Error::Other(format!(
                         "Couldn't download Apple's developer files ({name}: HTTP {}). Check the internet connection.",
@@ -404,11 +435,11 @@ async fn invoke(udid: &str, action: &str, input: plist::Dictionary) -> Result<()
     let (mut adapter, mut handshake) = match local_provider(udid).await {
         Ok(provider) => {
             let loaded = load_developer_tools(&provider).await?;
-            let proxy = CoreDeviceProxy::connect(&provider).await?;
+            let proxy = CoreDeviceProxy::connect(&provider).await.during("opening the developer tunnel")?;
             let rsd_port = proxy.tunnel_info().server_rsd_port;
-            let mut adapter = proxy.create_software_tunnel()?.to_async_handle();
-            let stream = adapter.connect(rsd_port).await?;
-            let mut handshake = RsdHandshake::new(stream).await?;
+            let mut adapter = proxy.create_software_tunnel().during("starting the developer tunnel")?.to_async_handle();
+            let stream = adapter.connect(rsd_port).await.during("connecting through the developer tunnel")?;
+            let mut handshake = RsdHandshake::new(stream).await.during("listing the iPhone's developer services")?;
             if !loaded {
                 load_developer_tools_tunneled(&mut adapter, &mut handshake).await?;
             }
@@ -420,8 +451,8 @@ async fn invoke(udid: &str, action: &str, input: plist::Dictionary) -> Result<()
             (adapter, handshake)
         }
     };
-    let mut service = SimulateLocation::connect_rsd(&mut adapter, &mut handshake).await?;
-    service.0.invoke_with_plist_action(FEATURE, input, action).await?;
+    let mut service = SimulateLocation::connect_rsd(&mut adapter, &mut handshake).await.during("opening the location service")?;
+    service.0.invoke_with_plist_action(FEATURE, input, action).await.during("talking to the location service")?;
     Ok(())
 }
 
@@ -435,5 +466,21 @@ impl RsdService for SimulateLocation {
 
     async fn from_stream(stream: Box<dyn ReadWrite>) -> std::result::Result<Self, IdeviceError> {
         Ok(Self(CoreDeviceServiceClient::new(stream).await?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_name_their_step() {
+        let closed = || IdeviceError::Socket(std::io::Error::other("closed"));
+        let e = Err::<(), _>(closed()).during("opening the developer tunnel").unwrap_err();
+        assert_eq!(e.to_string(), "Something went wrong while opening the developer tunnel: device socket io failed (closed)");
+        // the first step to name it wins, and clear errors keep their own words
+        assert!(Err::<(), _>(e).during("another step").unwrap_err().to_string().contains("opening the developer tunnel"));
+        let locked = Err::<(), _>(IdeviceError::DeviceLocked).during("opening the developer tunnel").unwrap_err();
+        assert!(locked.to_string().starts_with("Unlock the iPhone"));
     }
 }

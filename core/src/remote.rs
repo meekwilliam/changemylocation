@@ -23,7 +23,7 @@ use idevice::{
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 
-use crate::{Error, LABEL, Link, Phone, Result, app_dir, device_name, local_provider};
+use crate::{During, Error, LABEL, Link, Phone, Result, app_dir, device_name, local_provider};
 
 /// where most phones listen, some use another port, which bonjour tells us while pairing
 const USUAL_PORT: u16 = 49152;
@@ -113,9 +113,9 @@ async fn pair(udid: &str, address: &str) -> Result<Saved> {
     let name = device_name(&provider).await.unwrap_or_else(|| "iPhone".into());
     // the id comes from this text and has to differ between computers, or pairing a second one replaces the first
     let mut key = RpPairingFile::generate(&format!("{LABEL} {:?} {}", std::time::SystemTime::now(), std::process::id()));
-    let mut client = RemotePairingLockdownService::connect(&provider).await?.into_client(LABEL)?;
+    let mut client = RemotePairingLockdownService::connect(&provider).await.during("opening the pairing service")?.into_client(LABEL)?;
     // the phone ignores a pairing request until a verify has failed first, which is what connect does with a new key
-    client.connect(&mut key, || async { "000000".to_string() }).await?;
+    client.connect(&mut key, || async { "000000".to_string() }).await.during("pairing")?;
     let port = announced_port(key.alt_irk().unwrap_or_default()).await.unwrap_or(USUAL_PORT);
     Ok(Saved { name, address: address.into(), port, key: plist::Data::new(key.to_bytes()) })
 }
@@ -200,21 +200,23 @@ async fn open(udid: &str, saved: &Saved, addresses: &[IpAddr]) -> Result<(Adapte
     })?;
     let mut key = RpPairingFile::from_bytes(saved.key.as_ref())?;
     let mut client = RemotePairingClient::new(RpPairingSocket::new(stream), LABEL);
-    client.attempt_pair_verify().await?;
+    client.attempt_pair_verify().await.during("greeting the iPhone")?;
     // idevice's connect() would start a new pairing here if the phone says no, which should only happen in set up
     client.validate_pairing(&mut key).await.map_err(|e| match e {
         IdeviceError::RemotePairing(RemotePairingError::PairVerifyFailed) => Error::Refused,
-        e => e.into(),
+        e => Error::During("checking the pairing", e),
     })?;
-    let port = client.create_tcp_listener().await?;
-    let tunnel = connect_tls_psk_tunnel_native(TcpStream::connect(SocketAddr::new(ip, port)).await?, client.encryption_key()).await?;
+    let port = client.create_tcp_listener().await.during("asking for a developer tunnel")?;
+    let tunnel = connect_tls_psk_tunnel_native(TcpStream::connect(SocketAddr::new(ip, port)).await?, client.encryption_key())
+        .await
+        .during("opening the developer tunnel")?;
     let info = tunnel.info.clone();
     let parse = |ip: &str| ip.parse::<IpAddr>().map_err(|_| Error::Other("The iPhone gave a bad tunnel address.".into()));
     let mut adapter = Adapter::new(Box::new(tunnel.into_inner()), parse(&info.client_address)?, parse(&info.server_address)?);
     adapter.set_mss((info.mtu as usize).saturating_sub(60));
     let mut adapter = adapter.to_async_handle();
-    let rsd = adapter.connect(info.server_rsd_port).await?;
-    let handshake = RsdHandshake::new(rsd).await?;
+    let rsd = adapter.connect(info.server_rsd_port).await.during("connecting through the developer tunnel")?;
+    let handshake = RsdHandshake::new(rsd).await.during("listing the iPhone's developer services")?;
     if handshake.properties.get("UniqueDeviceID").and_then(plist::Value::as_string) != Some(udid) {
         return Err(Error::Other(format!("{} is a different iPhone.", saved.address)));
     }

@@ -315,7 +315,7 @@ final class Phone: Identifiable {
             note("location handed to the phone; it holds it with nothing connected")
             show("Location set to \(c.text(5))", error: false)
         } else {
-            note("couldn't set it: \(lastLine(r.messages))")
+            note("couldn't set it: \(r.messages)")
             show("Couldn't set \(name)'s location: \(lastLine(r.messages))", error: true)
         }
         return r.ok
@@ -336,7 +336,7 @@ final class Phone: Identifiable {
             note("route handed to the phone; it moves on its own")
             show("On the way, arriving around \(arrival)", error: false)
         } else {
-            note("couldn't start the route: \(lastLine(r.messages))")
+            note("couldn't start the route: \(r.messages)")
             show("Couldn't start \(name)'s route: \(lastLine(r.messages))", error: true)
         }
         return r.ok
@@ -357,6 +357,7 @@ final class Phone: Identifiable {
             paused = Paused(points: rest.map { [$0.latitude, $0.longitude] }, speed: trip.speed, anchor: [held.latitude, held.longitude])
             show("Paused", error: false)
         } else {
+            note("couldn't pause it: \(r.messages)")
             show("Couldn't pause \(name): \(lastLine(r.messages))", error: true)
         }
     }
@@ -374,6 +375,7 @@ final class Phone: Identifiable {
             self.paused = nil
             show("On the move again", error: false)
         } else {
+            note("couldn't resume it: \(r.messages)")
             show("Couldn't resume \(name): \(lastLine(r.messages))", error: true)
         }
     }
@@ -398,7 +400,7 @@ final class Phone: Identifiable {
             note("wander handed to the phone; it moves on its own")
             show("Wandering around \(c.text(5))", error: false)
         } else {
-            note("couldn't start wandering: \(lastLine(r.messages))")
+            note("couldn't start wandering: \(r.messages)")
             show("Couldn't start \(name) wandering: \(lastLine(r.messages))", error: true)
             return false
         }
@@ -416,6 +418,7 @@ final class Phone: Identifiable {
             paused = nil
             show("Back to the real location", error: false)
         } else {
+            note("couldn't reset it: \(r.messages)")
             show("Couldn't reset \(name): \(lastLine(r.messages))", error: true)
         }
     }
@@ -426,7 +429,7 @@ final class Phone: Identifiable {
         defer { busy = false }
         let r = await Engine.run(["set-up-away", id, address])
         guard r.ok else {
-            note("couldn't set up tailscale: \(lastLine(r.messages))")
+            note("couldn't set up tailscale: \(r.messages)")
             return lastLine(r.messages)
         }
         awayAddress = address
@@ -446,6 +449,7 @@ final class Phone: Identifiable {
 
     /// records each set and reset in ~/Library/Logs/changemylocation.log
     func note(_ text: String) {
+        let text = text.replacingOccurrences(of: "\n", with: " / ")
         let line = "\(Self.timestamp.string(from: Date())) [\(id.suffix(4))] app: \(text)\n"
         let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/changemylocation.log")
         if let h = try? FileHandle(forWritingTo: url) {
@@ -1451,7 +1455,7 @@ struct ContentView: View {
                 .foregroundStyle(phone.messageIsError ? .orange : .green)
         }
         .font(.system(size: 13, weight: .semibold, design: .rounded))
-        .lineLimit(2)
+        .lineLimit(3)
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
         .glassEffect(.regular, in: .capsule)
