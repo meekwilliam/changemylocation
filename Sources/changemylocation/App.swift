@@ -1455,7 +1455,7 @@ struct ContentView: View {
                 .foregroundStyle(phone.messageIsError ? .orange : .green)
         }
         .font(.system(size: 13, weight: .semibold, design: .rounded))
-        .lineLimit(3)
+        .lineLimit(5)
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
         .glassEffect(.regular, in: .capsule)

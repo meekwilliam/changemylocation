@@ -5,7 +5,14 @@
 //! userspace tcp stack so nothing needs admin rights, the iphone is reached through apple's device service,
 //! `usbmuxd`, which macos has built in and windows gets from the apple devices app
 
-use std::{borrow::Cow, fmt, future::Future, path::PathBuf, time::Duration};
+use std::{
+    borrow::Cow,
+    fmt,
+    future::Future,
+    path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 use idevice::{
     IdeviceError, IdeviceService, ReadWrite, RsdService,
@@ -33,7 +40,19 @@ const ROUTE: &str = "com.apple.coredevice.action.startlocationsimulation";
 /// apple's personalized developer disk image, the same files xcode ships, mirrored on github
 const DDI_URL: &str =
     "https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/main/PersonalizedImages/Xcode_iOS_DDI_Personalized";
-const DDI_FILES: [&str; 3] = ["Image.dmg", "Image.dmg.trustcache", "BuildManifest.plist"];
+/// for networks that block github, like in mainland china, a fixed copy so the fingerprints below can vouch for it
+const DDI_BACKUP_URL: &str = "https://cdn.jsdelivr.net/gh/doronz88/DeveloperDiskImage@76b9671e92e25ee2edd461ddf2e16de42b5fde5a/PersonalizedImages/Xcode_iOS_DDI_Personalized";
+/// smallest first, so a blocked source shows before the big one, with the sha-256 of the backup's copy
+const DDI_FILES: [(&str, &str); 3] = [
+    ("Image.dmg.trustcache", "9a37d231c13a26745a40d5f786c57dc6b7ea9de4243fd196aba02cbd576370f5"),
+    ("BuildManifest.plist", "9fee1f773fae2c81f313d4e04872a756d4cce2896354d6321e6d66fbb9b91816"),
+    ("Image.dmg", "90e3ceb3dfb331f1336a8825a033057ca9472ed7a327bb9aedf86caf734bc51e"),
+];
+/// some networks drop a blocked connection without a word, so the first file can't take long
+const FIRST_FILE: Duration = Duration::from_secs(10);
+const ALL_FILES: Duration = Duration::from_secs(5 * 60);
+/// a slow download isn't the iphone's fault, it doesn't count toward the minute
+static DOWNLOADING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug)]
 pub enum Error {
@@ -285,7 +304,17 @@ pub async fn clear_location(udid: &str) -> Result<()> {
 
 /// a sleeping phone can leave a connection hanging, give up after a minute so the app never waits forever
 pub async fn within_a_minute<T>(action: impl Future<Output = Result<T>>) -> Result<T> {
-    tokio::time::timeout(Duration::from_secs(60), action).await.unwrap_or(Err(Error::Device(IdeviceError::Timeout)))
+    let mut action = std::pin::pin!(action);
+    let mut seconds_left = 60;
+    while seconds_left > 0 {
+        if let Ok(result) = tokio::time::timeout(Duration::from_secs(1), action.as_mut()).await {
+            return result;
+        }
+        if !DOWNLOADING.load(Ordering::Relaxed) {
+            seconds_left -= 1;
+        }
+    }
+    Err(Error::Device(IdeviceError::Timeout))
 }
 
 /// the last four characters of a udid, enough to tell phones apart in names and logs
@@ -354,7 +383,7 @@ async fn load_developer_tools(provider: &dyn IdeviceProvider) -> Result<bool> {
     if has_developer_tools(&mounter.copy_devices().await.during("checking for developer tools")?) {
         return Ok(true);
     }
-    let [image, trust_cache, manifest] = developer_disk_image().await?;
+    let [trust_cache, manifest, image] = developer_disk_image().await?;
     let chip_id = chip_id(provider).await.during("reading the chip ID")?;
     match mounter.mount_personalized(provider, image, trust_cache, &manifest, None, chip_id).await {
         Ok(()) => {
@@ -379,7 +408,7 @@ async fn load_developer_tools_tunneled(
     if has_developer_tools(&mounter.copy_devices().await.during("checking for developer tools")?) {
         return Ok(());
     }
-    let [image, trust_cache, manifest] = developer_disk_image().await?;
+    let [trust_cache, manifest, image] = developer_disk_image().await?;
     let chip_id = handshake
         .properties
         .get("UniqueChipID")
@@ -390,30 +419,89 @@ async fn load_developer_tools_tunneled(
     Ok(())
 }
 
-/// apple's developer disk image files, downloaded once and cached
+/// apple's developer disk image files in the order of `DDI_FILES`, downloaded once and cached
 async fn developer_disk_image() -> Result<[Vec<u8>; 3]> {
     let dir = app_dir().join("DeveloperDiskImage");
+    if let Some(files) = cached(&dir).await {
+        return Ok(files);
+    }
+    DOWNLOADING.store(true, Ordering::Relaxed);
+    let files = download_disk_image(&[(DDI_URL, false), (DDI_BACKUP_URL, true)]).await;
+    DOWNLOADING.store(false, Ordering::Relaxed);
+    let files = files?;
     tokio::fs::create_dir_all(&dir).await?;
-    let mut files: Vec<Vec<u8>> = Vec::new();
-    for name in DDI_FILES {
-        let path = dir.join(name);
-        let bytes = match tokio::fs::read(&path).await {
-            Ok(bytes) if !bytes.is_empty() => bytes,
-            _ => {
-                let response = idevice::http::get(format!("{DDI_URL}/{name}")).await.during("downloading Apple's developer files")?;
-                if response.status != 200 {
-                    return Err(Error::Other(format!(
-                        "Couldn't download Apple's developer files ({name}: HTTP {}). Check the internet connection.",
-                        response.status
-                    )));
+    for ((name, _), bytes) in DDI_FILES.iter().zip(&files) {
+        // renamed into place, so quitting halfway doesn't leave half a file
+        let part = dir.join(format!("{name}.part"));
+        tokio::fs::write(&part, bytes).await?;
+        tokio::fs::rename(&part, dir.join(name)).await?;
+    }
+    Ok(files)
+}
+
+/// all three or nothing, files from different versions don't work together
+async fn cached(dir: &std::path::Path) -> Option<[Vec<u8>; 3]> {
+    let mut files = Vec::new();
+    for (name, _) in DDI_FILES {
+        files.push(tokio::fs::read(dir.join(name)).await.ok().filter(|bytes| !bytes.is_empty())?);
+    }
+    files.try_into().ok()
+}
+
+/// tries each source twice, a blocked connection sometimes gets through, `true` marks a source to check fingerprints on
+async fn download_disk_image(sources: &[(&str, bool)]) -> Result<[Vec<u8>; 3]> {
+    let mut problems = vec![String::new(); sources.len()];
+    let attempts = async {
+        for _ in 0..2 {
+            for ((url, check), problem) in sources.iter().zip(&mut problems) {
+                match download_from(url, *check).await {
+                    Ok(files) => return Some(files),
+                    Err(e) => {
+                        let host = url.split('/').nth(2).unwrap_or(url);
+                        eprintln!("Couldn't download Apple's developer files from {host}: {e}");
+                        *problem = format!("{host}: {e}");
+                    }
                 }
-                tokio::fs::write(&path, &response.body).await?;
-                response.body
             }
-        };
-        files.push(bytes);
+        }
+        None
+    };
+    if let Ok(Some(files)) = tokio::time::timeout(ALL_FILES, attempts).await {
+        return Ok(files);
+    }
+    problems.retain(|problem| !problem.is_empty());
+    let why = if problems.is_empty() { "too slow".into() } else { problems.join(", ") };
+    Err(Error::Other(format!(
+        "Couldn't download Apple's developer files. The iPhone is fine, it's the internet connection. Try another network, or turn a VPN on or off. ({why})"
+    )))
+}
+
+async fn download_from(url: &str, check: bool) -> std::result::Result<[Vec<u8>; 3], String> {
+    let mut files = Vec::new();
+    for (name, sha256) in DDI_FILES {
+        let limit = if files.is_empty() { FIRST_FILE } else { ALL_FILES };
+        let response = tokio::time::timeout(limit, idevice::http::get(format!("{url}/{name}")))
+            .await
+            .map_err(|_| "no answer".to_string())?
+            .map_err(|e| std::error::Error::source(&e).map_or(e.to_string(), |cause| cause.to_string()))?;
+        if response.status != 200 {
+            return Err(format!("HTTP {}", response.status));
+        }
+        // a connection cut halfway comes back as a shorter file, not as an error
+        let promised = response.header("content-length").and_then(|length| length.trim().parse::<usize>().ok());
+        if response.body.is_empty() || promised.is_some_and(|length| length != response.body.len()) {
+            return Err(format!("{name} was cut off"));
+        }
+        if check && fingerprint(&response.body) != sha256 {
+            return Err(format!("{name} isn't the expected file"));
+        }
+        files.push(response.body);
     }
     Ok(files.try_into().expect("three files"))
+}
+
+fn fingerprint(bytes: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, bytes).as_ref().iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// where changemylocation keeps its files, %APPDATA%\changemylocation on windows,
@@ -482,5 +570,40 @@ mod tests {
         assert!(Err::<(), _>(e).during("another step").unwrap_err().to_string().contains("opening the developer tunnel"));
         let locked = Err::<(), _>(IdeviceError::DeviceLocked).during("opening the developer tunnel").unwrap_err();
         assert!(locked.to_string().starts_with("Unlock the iPhone"));
+    }
+
+    /// a local server that answers every request the same way
+    async fn serve(answer: &'static [u8]) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut [0; 1024]).await;
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, answer).await;
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn bad_downloads_are_refused() {
+        let whole = serve(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nfile").await;
+        assert!(download_from(&whole, false).await.is_ok());
+        assert!(download_from(&whole, true).await.unwrap_err().contains("isn't the expected file"));
+        let cut = serve(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nfile").await;
+        assert!(download_from(&cut, false).await.unwrap_err().contains("cut off"));
+        let missing = serve(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await;
+        // the second source steps in, and when none works the message says why for each
+        assert!(download_disk_image(&[(&missing, false), (&whole, false)]).await.is_ok());
+        let e = download_disk_image(&[(&missing, false), (&cut, false)]).await.unwrap_err().to_string();
+        assert!(e.contains("HTTP 404") && e.contains("cut off") && !e.contains('\n'), "{e}");
+    }
+
+    #[tokio::test]
+    #[ignore = "downloads 20 mb"]
+    async fn backup_source_works() {
+        download_from(DDI_BACKUP_URL, true).await.unwrap();
+        // nothing listens on port 9, like a network that refuses github
+        download_disk_image(&[("https://127.0.0.1:9", false), (DDI_BACKUP_URL, true)]).await.unwrap();
     }
 }

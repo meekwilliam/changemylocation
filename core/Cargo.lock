@@ -187,6 +187,7 @@ dependencies = [
  "dirs",
  "idevice",
  "plist",
+ "ring",
  "serde",
  "tokio",
  "tracing-subscriber",
