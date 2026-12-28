@@ -1,0 +1,46 @@
+name: CodeQL
+
+# github's security scan with the same checks as its automatic setup, which only runs on apple silicon macs and gets
+# cancelled when github has none free, this one can also be re-run
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "23 7 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { language: actions, os: ubuntu-latest, build-mode: none }
+          - { language: javascript-typescript, os: ubuntu-latest, build-mode: none }
+          - { language: rust, os: ubuntu-latest, build-mode: none }
+          - { language: swift, os: macos-26-intel, build-mode: autobuild }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+      - if: matrix.build-mode == 'autobuild'
+        uses: github/codeql-action/autobuild@v4
+      - uses: github/codeql-action/analyze@v4
+        with:
+          category: "/language:${{ matrix.language }}"
