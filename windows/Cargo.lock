@@ -425,6 +425,7 @@ dependencies = [
  "dirs",
  "idevice",
  "plist",
+ "ring",
  "serde",
  "tokio",
  "tracing-subscriber",
@@ -432,7 +433,7 @@ dependencies = [
 
 [[package]]
 name = "changemylocation-windows"
-version = "2.4.1"
+version = "2.4.2"
 dependencies = [
  "base64 0.22.1",
  "changemylocation-core",
