@@ -8,7 +8,7 @@
 use std::{fs, io::Write, path::PathBuf};
 
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
-use changemylocation_core::{self as engine, Link, http::HttpRequest, short_udid as short, within_a_minute};
+use changemylocation_core::{self as engine, Link, Phone, http::HttpRequest, short_udid as short, within_a_minute};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
@@ -45,25 +45,67 @@ struct Update {
 #[tauri::command]
 async fn phones() -> Value {
     match engine::phones().await {
-        Ok(found) => {
-            let last = load_state();
-            json!(
-                found
-                    .iter()
-                    .map(|p| json!({
-                        "udid": p.udid,
-                        "name": p.name,
-                        "connection": if p.link == Link::Usb { "USB" } else { "Network" },
-                        "developerMode": p.developer_mode,
-                        "last": last.get(&p.udid),
-                    }))
-                    .collect::<Vec<_>>()
-            )
-        }
+        Ok(found) => listed(&found),
         Err(e) => {
             log(&format!("listing phones failed: {e}"));
             json!({ "error": "Can't see any iPhones. Install Apple Devices from the Microsoft Store, then plug in your iPhone." })
         }
+    }
+}
+
+/// the set-up phones answering over tailscale, apart from the ones here since one that's off takes seconds to give up on
+#[tauri::command]
+async fn away_phones() -> Value {
+    listed(&engine::remote::phones().await)
+}
+
+fn listed(phones: &[Phone]) -> Value {
+    let last = load_state();
+    phones
+        .iter()
+        .map(|p| {
+            json!({
+                "udid": p.udid,
+                "name": p.name,
+                "connection": match p.link {
+                    Link::Usb => "USB",
+                    Link::WiFi => "Network",
+                    Link::Away => "Away",
+                },
+                "developerMode": p.developer_mode,
+                "last": last.get(&p.udid),
+                "awayAddress": engine::remote::address(&p.udid),
+            })
+        })
+        .collect()
+}
+
+/// the spot each phone holds
+#[tauri::command]
+fn spots() -> Value {
+    Value::Object(load_state())
+}
+
+/// pairs for reaching the phone at its tailscale address
+#[tauri::command]
+async fn set_up_away(udid: String, address: String) -> Reply {
+    match within_a_minute(engine::remote::set_up(&udid, &address)).await {
+        Ok(()) => {
+            log(&format!("[{}] set up over tailscale", short(&udid)));
+            Reply { ok: true, message: "Ready to use away from home".into() }
+        }
+        Err(e) => {
+            log(&format!("[{}] couldn't set up tailscale: {e}", short(&udid)));
+            Reply { ok: false, message: e.to_string() }
+        }
+    }
+}
+
+#[tauri::command]
+async fn forget_away(udid: String) -> Reply {
+    match engine::remote::forget(&udid) {
+        Ok(()) => Reply { ok: true, message: "Removed".into() },
+        Err(e) => Reply { ok: false, message: format!("Couldn't remove it: {e}") },
     }
 }
 
@@ -152,9 +194,9 @@ async fn start_route(udid: String, points: Vec<[f64; 2]>, speed: f64, name: Opti
 
 /// the phone walks slowly around the spot on its own for hours, the engine makes up the path
 #[tauri::command]
-async fn wander(udid: String, lat: f64, lon: f64, name: Option<String>) -> Reply {
-    log(&format!("[{}] Wander pressed ({lat:.5}, {lon:.5})", short(&udid)));
-    let points = engine::wander_route(lat, lon);
+async fn wander(udid: String, lat: f64, lon: f64, radius: f64, name: Option<String>) -> Reply {
+    log(&format!("[{}] Wander pressed ({lat:.5}, {lon:.5}), {radius:.0} m", short(&udid)));
+    let points = engine::wander_route(lat, lon, radius.clamp(5.0, 5000.0));
     match within_a_minute(engine::play_route(&udid, &points, engine::WANDER_SPEED)).await {
         Ok(()) => {
             let points: Vec<[f64; 2]> = points.iter().map(|&(a, b)| [a, b]).collect();
@@ -309,10 +351,10 @@ async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// opens a changemylocation page on github in the browser
+/// opens a changemylocation page on github, or tailscale's download page, in the browser
 #[tauri::command]
 fn open_page(url: String) {
-    if !url.starts_with("https://github.com/meekwilliam/changemylocation/") {
+    if !url.starts_with("https://github.com/meekwilliam/changemylocation/") && url != "https://tailscale.com/download" {
         return;
     }
     let opener = if cfg!(windows) { "explorer" } else { "open" };
@@ -399,6 +441,10 @@ fn main() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             phones,
+            away_phones,
+            spots,
+            set_up_away,
+            forget_away,
             set,
             clear,
             plan_route,

@@ -62,9 +62,6 @@ extension MKMultiPoint {
 
 enum Mode: Hashable { case spot, route, draw, wander }
 
-/// how far wander strays from its spot, the engine's WANDER_RADIUS_METRES
-let wanderRadius: CLLocationDistance = 40
-
 /// a route or wander the phone is playing, kept so the map can show where the phone is along it
 struct Trip: Codable {
     var points: [[Double]]
@@ -382,11 +379,11 @@ final class Phone: Identifiable {
 
     /// the phone walks slowly around the spot on its own for hours, the engine makes up the path
     @discardableResult
-    func wander(around c: CLLocationCoordinate2D) async -> Bool {
+    func wander(around c: CLLocationCoordinate2D, radius: CLLocationDistance) async -> Bool {
         busy = true
         defer { busy = false }
-        note("Wander pressed (\(c.text(5)))")
-        let r = await Engine.run(["wander", id, "\(c.latitude)", "\(c.longitude)"])
+        note("Wander pressed (\(c.text(5)), \(Int(radius.rounded())) m)")
+        let r = await Engine.run(["wander", id, "\(c.latitude)", "\(c.longitude)", "\(radius)"])
         // the engine prints its speed, then the path it handed the phone
         let lines = r.output.split(separator: "\n")
         if r.ok, let speed = lines.first.flatMap({ Double($0) }) {
@@ -491,13 +488,131 @@ func parseCoordinate(_ text: String) -> CLLocationCoordinate2D? {
     return CLLocationCoordinate2D(latitude: parts[0], longitude: parts[1])
 }
 
+extension MKPolyline {
+    var mapPoints: [MKMapPoint] { Array(UnsafeBufferPointer(start: points(), count: pointCount)) }
+}
+
 func describe(_ item: MKMapItem) -> String {
     item.address?.fullAddress.replacingOccurrences(of: "\n", with: ", ") ?? ""
 }
 
+/// a place offered under a search box, apple only gives a suggestion's coordinate once it's picked
+struct Found: Identifiable {
+    let title: String
+    let subtitle: String
+    var place: Place?
+    var suggestion: MKLocalSearchCompletion?
+    /// the same place keeps its row while more is typed
+    var id: String { "\(title)\n\(subtitle)" }
+}
+
+/// what one search box offers, apple's suggestions while typing, or full results after return
+@MainActor @Observable
+final class Finder: NSObject, MKLocalSearchCompleterDelegate {
+    private(set) var found: [Found] = []
+    private(set) var looking = false
+    @ObservationIgnored private let completer = MKLocalSearchCompleter()
+    @ObservationIgnored private let limit: Int
+    /// suggestions can arrive after the box was cleared or return was pressed, those are ignored
+    @ObservationIgnored private var typing = false
+    @ObservationIgnored private var turn = 0
+
+    init(limit: Int) {
+        self.limit = limit
+        super.init()
+        completer.resultTypes = [.address, .pointOfInterest]
+        completer.delegate = self
+    }
+
+    /// places near what the map shows come first
+    func prefer(_ region: MKCoordinateRegion) { completer.region = region }
+
+    func type(_ text: String) {
+        let text = text.trimmingCharacters(in: .whitespaces)
+        guard !text.isEmpty else { return clear() }
+        turn += 1
+        looking = false
+        if let c = parseCoordinate(text) {
+            typing = false
+            completer.cancel()
+            let place = Place(name: "Dropped Pin", subtitle: "", coordinate: c)
+            found = [Found(title: String(format: "%.6f, %.6f", c.latitude, c.longitude), subtitle: "Coordinates", place: place)]
+            return
+        }
+        typing = true
+        completer.queryFragment = text
+    }
+
+    func clear() {
+        turn += 1
+        typing = false
+        looking = false
+        completer.cancel()
+        found = []
+    }
+
+    /// everything apple finds for the text, none if something else was typed meanwhile
+    func search(_ text: String) async -> [Place]? {
+        clear()
+        let mine = turn
+        looking = true
+        let request = MKLocalSearch.Request()
+        request.naturalLanguageQuery = text
+        let items = (try? await MKLocalSearch(request: request).start().mapItems) ?? []
+        guard turn == mine else { return nil }
+        looking = false
+        let places = items.prefix(limit).map {
+            Place(name: $0.name ?? text, subtitle: describe($0), coordinate: $0.location.coordinate)
+        }
+        offer(places.map { Found(title: $0.name, subtitle: $0.subtitle, place: $0) })
+        return places
+    }
+
+    /// where an offered place is, none if apple can't say or something else was typed meanwhile
+    func locate(_ pick: Found) async -> Place? {
+        if let place = pick.place { return place }
+        guard let suggestion = pick.suggestion else { return nil }
+        turn += 1
+        typing = false
+        let mine = turn
+        looking = true
+        let item = try? await MKLocalSearch(request: MKLocalSearch.Request(completion: suggestion)).start().mapItems.first
+        guard turn == mine else { return nil }
+        looking = false
+        return item.map { Place(name: $0.name ?? pick.title, subtitle: describe($0), coordinate: $0.location.coordinate) }
+    }
+
+    private func offer(_ all: [Found]) {
+        var seen = Set<String>()
+        found = Array(all.filter { seen.insert($0.id).inserted }.prefix(limit))
+    }
+
+    // mapkit calls these on the main thread
+    nonisolated func completerDidUpdateResults(_ completer: MKLocalSearchCompleter) {
+        MainActor.assumeIsolated {
+            guard typing else { return }
+            offer(self.completer.results.map { Found(title: $0.title, subtitle: $0.subtitle, suggestion: $0) })
+        }
+    }
+
+    /// typing fast can fail one lookup, the next letter tries again, so keep what's shown
+    nonisolated func completer(_ completer: MKLocalSearchCompleter, didFailWithError error: Error) {}
+}
+
 // MARK: - views
 
-/// the phone on the map, like maps' own blue dot
+extension ShapeStyle where Self == Color {
+    /// the blue of the mac's own buttons and highlights, #007AFF, swiftui's .blue is a different one
+    static var macBlue: Color { Color(red: 0, green: 122 / 255, blue: 1) }
+
+    /// for small text and icons, that blue is too dark to read on dark glass, apple maps uses cyan there too
+    static var macBlueText: Color {
+        Color(nsColor: NSColor(name: nil) { look in
+            look.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? .systemCyan : NSColor(Color.macBlue)
+        })
+    }
+}
+
 /// the stroke under the pointer while drawing, in screen points
 @Observable final class Sketch {
     var points: [CGPoint] = []
@@ -515,17 +630,116 @@ struct SketchLine: View {
 
     var body: some View {
         Path { $0.addLines(sketch.points) }
-            .stroke(.blue, style: StrokeStyle(lineWidth: 6, lineCap: .round, lineJoin: .round))
+            .stroke(.macBlue, style: StrokeStyle(lineWidth: 6, lineCap: .round, lineJoin: .round))
             .allowsHitTesting(false)
     }
 }
 
+/// catches clicks and drags for drawing and lets everything else through, so two fingers still move, zoom and turn the
+/// map, a swiftui drag gesture needs the map's own panning off, which stops the trackpad too
+struct DrawPad: NSViewRepresentable {
+    var moved: (_ from: CGPoint, _ to: CGPoint) -> Void
+    var ended: (_ at: CGPoint) -> Void
+
+    final class Pad: NSView {
+        var moved: (CGPoint, CGPoint) -> Void = { _, _ in }
+        var ended: (CGPoint) -> Void = { _ in }
+        private var start = CGPoint.zero
+
+        override var isFlipped: Bool { true }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            // control-click is a right-click, for the map's menu
+            guard let event = NSApp.currentEvent, !event.modifierFlags.contains(.control),
+                  [.leftMouseDown, .leftMouseDragged, .leftMouseUp].contains(event.type) else { return nil }
+            return super.hitTest(point)
+        }
+
+        private func spot(_ event: NSEvent) -> CGPoint { convert(event.locationInWindow, from: nil) }
+
+        override func mouseDown(with event: NSEvent) { start = spot(event) }
+
+        override func mouseDragged(with event: NSEvent) {
+            let point = spot(event)
+            // a shaky click isn't a drag
+            if hypot(point.x - start.x, point.y - start.y) >= 3 { moved(start, point) }
+        }
+
+        override func mouseUp(with event: NSEvent) { ended(spot(event)) }
+    }
+
+    func makeNSView(context: Context) -> Pad { Pad() }
+
+    func updateNSView(_ pad: Pad, context: Context) {
+        pad.moved = moved
+        pad.ended = ended
+    }
+}
+
+/// a row of icons with one picked, like the car, walk and transit switch in apple maps
+struct IconSwitch<T: Hashable>: View {
+    @Binding var selection: T
+    let items: [(value: T, name: String, icon: String)]
+    @Namespace private var space
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(items, id: \.value) { item in
+                let on = selection == item.value
+                Button {
+                    withAnimation(.snappy(duration: 0.25)) { selection = item.value }
+                } label: {
+                    Image(systemName: item.icon)
+                        .font(.system(size: 14, weight: .medium))
+                        .frame(maxWidth: .infinity, minHeight: 28)
+                        .background {
+                            if on {
+                                // white in light mode, light gray in dark
+                                Capsule().fill(Color(nsColor: .controlColor)).matchedGeometryEffect(id: "picked", in: space)
+                            }
+                        }
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .help(item.name)
+                .accessibilityLabel(item.name)
+                .accessibilityAddTraits(on ? .isSelected : [])
+            }
+        }
+        .padding(2)
+        .background(Capsule().fill(.quaternary))
+    }
+}
+
+/// a white icon or number on a solid circle, glass washes out .red and the other named colors, so these are fixed
+struct Badge: View {
+    let icon: String
+    let color: Color
+    var size: CGFloat = 20
+
+    static let green = Color(red: 0.204, green: 0.78, blue: 0.349)
+    static let red = Color(red: 1, green: 0.22, blue: 0.235)
+    static let orange = Color(red: 1, green: 0.553, blue: 0.157)
+
+    var body: some View {
+        Group {
+            if Int(icon) == nil { Image(systemName: icon).contentTransition(.symbolEffect(.replace)) } else { Text(icon) }
+        }
+        .font(.system(size: size * 0.5, weight: .semibold))
+        .foregroundStyle(.white)
+        .frame(width: size, height: size)
+        .background(Circle().fill(color))
+    }
+}
+
+/// the phone on the map, like maps' own blue dot
 struct PhoneDot: View {
     var active: Bool
     @State private var pulse = false
 
     var body: some View {
-        let color: Color = active ? .blue : .gray
+        let color: Color = active ? .macBlue : .gray
         ZStack {
             Circle()
                 .fill(color.opacity(0.3))
@@ -537,7 +751,7 @@ struct PhoneDot: View {
                 .frame(width: 22, height: 22)
                 .shadow(color: .black.opacity(0.3), radius: 3, y: 1)
             Circle()
-                .fill(color.gradient)
+                .fill(color)
                 .frame(width: 15, height: 15)
         }
         .onAppear {
@@ -552,10 +766,9 @@ struct ContentView: View {
         center: CLLocationCoordinate2D(latitude: 37.3349, longitude: -122.0090),
         span: MKCoordinateSpan(latitudeDelta: 0.05, longitudeDelta: 0.05)))
     @State private var query = ""
-    @State private var results: [Place] = []
+    @State private var finder = Finder(limit: 6)
     /// the picked spot when no phone is connected yet
     @State private var draft: Place?
-    @State private var searching = false
     /// last pointer position over the map, used as the right-click spot
     @State private var pointer: CGPoint?
     @FocusState private var searchFocused: Bool
@@ -576,17 +789,18 @@ struct ContentView: View {
     @State private var mac = Here()
     /// what's typed into the stop being edited, and the places it found
     @State private var stopQuery = ""
-    @State private var stopResults: [Place] = []
-    @State private var stopSearching = false
+    @State private var stopFinder = Finder(limit: 4)
     @FocusState private var stopFocused: Bool
     @AppStorage("askedForStar") private var askedForStar = false
     /// a path drawn by hand, one list per drag or click, each carrying on from the last
     @State private var strokes: [[CLLocationCoordinate2D]] = []
-    /// on, dragging the map draws, off, it moves the map as usual
-    @State private var penDown = true
+    /// how far wander strays from its spot, in metres
+    @State private var wanderRadius: CLLocationDistance = 40
     /// the stroke being drawn right now, on screen, kept apart so the map isn't redrawn on every move
     @State private var sketch = Sketch()
     @State private var askingForStar = false
+    @Namespace private var mapScope
+    private let panelWidth: CGFloat = 320
     @State private var settingUpAway = false
 
     private var phone: Phone? { manager.selectedPhone }
@@ -605,11 +819,12 @@ struct ContentView: View {
     var body: some View {
         ZStack {
             MapReader { proxy in
-                // while drawing a drag draws instead of moving the map, zooming still works
-                Map(position: $camera, interactionModes: mode == .draw && penDown ? [.zoom, .rotate, .pitch] : .all) {
+                Map(position: $camera, scope: mapScope) {
                     if mode == .route {
                         ForEach(legs.indices, id: \.self) { i in
-                            MapPolyline(legs[i].polyline).stroke(.blue, lineWidth: 6)
+                            // apple's own route line turns the whole map into a plainer one, the same points as a
+                            // plain line don't
+                            MapPolyline(points: legs[i].polyline.mapPoints).stroke(.macBlue, lineWidth: 6)
                         }
                         ForEach(stops.indices, id: \.self) { i in
                             if let stop = stops[i] {
@@ -624,7 +839,7 @@ struct ContentView: View {
                         }
                     } else if mode == .draw {
                         if path.count > 1 {
-                            MapPolyline(coordinates: path).stroke(.blue, style: StrokeStyle(lineWidth: 6, lineCap: .round, lineJoin: .round))
+                            MapPolyline(coordinates: path).stroke(.macBlue, style: StrokeStyle(lineWidth: 6, lineCap: .round, lineJoin: .round))
                         }
                         if let first = path.first {
                             Marker("Start", systemImage: travel.icon, coordinate: first).tint(.green)
@@ -637,16 +852,16 @@ struct ContentView: View {
                             if let place = p.selected, !p.isResting(at: place.coordinate) {
                                 // named after the place, only the phone's own dot carries its name
                                 Marker(place.name, systemImage: "mappin", coordinate: place.coordinate)
-                                    .tint(p.id == manager.selectedID ? .blue : .gray)
+                                    .tint(p.id == manager.selectedID ? .macBlue : .gray)
                             }
                         }
                         if phone == nil, let draft {
-                            Marker(draft.name, systemImage: "mappin", coordinate: draft.coordinate).tint(.blue)
+                            Marker(draft.name, systemImage: "mappin", coordinate: draft.coordinate).tint(.macBlue)
                         }
                         if mode == .wander, let c = current?.coordinate {
                             MapCircle(center: c, radius: wanderRadius)
-                                .foregroundStyle(.blue.opacity(0.12))
-                                .stroke(.blue.opacity(0.5), lineWidth: 1.5)
+                                .foregroundStyle(.macBlue.opacity(0.12))
+                                .stroke(.macBlue.opacity(0.5), lineWidth: 1.5)
                         }
                     }
                     ForEach(manager.phones) { p in
@@ -658,28 +873,36 @@ struct ContentView: View {
                     }
                 }
                 .mapStyle(.standard(elevation: .realistic))
-                .mapControls { MapCompass(); MapZoomStepper(); MapScaleView() }
-                .onTapGesture { point in
-                    guard let c = proxy.convert(point, from: .local) else { return }
-                    // a click while drawing adds a straight bit to the path
+                .mapControls { MapScaleView() }
+                // centers places in the part of the map the panel doesn't cover
+                .safeAreaPadding(.leading, panelWidth + 16)
+                // the padding above shifts the map's own local space, so points are all in the window's
+                .onTapGesture(coordinateSpace: .global) { point in
+                    guard mode != .draw, let c = proxy.convert(point, from: .global) else { return }
+                    pick(c)
+                }
+                .overlay { SketchLine(sketch: sketch).ignoresSafeArea() }
+                .overlay {
                     if mode == .draw {
-                        if penDown { strokes.append([c]) }
-                    } else {
-                        pick(c)
+                        DrawPad { from, to in
+                            sketch.add(from: from, to: to)
+                        } ended: { point in
+                            searchFocused = false
+                            // onto the map once the drag is done, rounding off the shaky bits, a plain click adds a
+                            // straight bit
+                            let stroke = sketch.points.compactMap { proxy.convert($0, from: .global) }
+                            sketch.points = []
+                            if stroke.count > 1 {
+                                strokes.append(smoothed(stroke))
+                            } else if let c = proxy.convert(point, from: .global) {
+                                strokes.append([c])
+                            }
+                        }
+                        .ignoresSafeArea()
                     }
                 }
-                .overlay { SketchLine(sketch: sketch) }
-                .simultaneousGesture(DragGesture(minimumDistance: 3)
-                    .onChanged { drag in sketch.add(from: drag.startLocation, to: drag.location) }
-                    .onEnded { _ in
-                        // onto the map once the drag is done, rounding off the shaky bits
-                        let stroke = sketch.points.compactMap { proxy.convert($0, from: .local) }
-                        sketch.points = []
-                        if !stroke.isEmpty { strokes.append(smoothed(stroke)) }
-                    },
-                    including: mode == .draw && penDown ? .all : .subviews)
                 // swiftui's context menu doesn't report where it was opened, so track the pointer instead
-                .onContinuousHover { phase in
+                .onContinuousHover(coordinateSpace: .global) { phase in
                     if case .active(let point) = phase { pointer = point }
                 }
                 .contextMenu {
@@ -759,18 +982,16 @@ struct ContentView: View {
                     .disabled(!canAct)
                 }
             }
+            .onMapCameraChange(frequency: .onEnd) { map in
+                finder.prefer(map.region)
+                stopFinder.prefer(map.region)
+            }
             .ignoresSafeArea()
 
-            VStack(spacing: 12) {
-                tabBar
-                searchArea
-                if let phone, !phone.message.isEmpty { notice(phone) }
-                Spacer()
-                bottomPanel
-            }
-            .padding(20)
-            .animation(.spring(duration: 0.4), value: phone?.message)
+            floating
         }
+        .mapScope(mapScope)
+        .animation(.spring(duration: 0.4), value: phone?.message)
         .task {
             await manager.refresh()
             // keep the connection status current while the app is open
@@ -794,14 +1015,16 @@ struct ContentView: View {
         }
         .onChange(of: editing) {
             stopQuery = ""
-            stopResults = []
+            stopFinder.clear()
         }
+        .onChange(of: query) { finder.type(query) }
+        .onChange(of: stopQuery) { stopFinder.type(stopQuery) }
         .onChange(of: manager.selectedID) {
-            results = []
+            finder.clear()
             if mode != .route, let place = current { fly(to: place.coordinate) }
         }
         .onChange(of: mode) {
-            results = []
+            query = ""
             // start the route from wherever the phone is set to, so the next click picks the destination
             if mode == .route && start == nil, let current {
                 stops[0] = current
@@ -820,26 +1043,115 @@ struct ContentView: View {
         } message: {
             Text("It's free and open source. A star on GitHub helps it grow, which keeps the updates and new features coming.")
         }
+        // opened from the menu under the app's name, few people need it
+        .focusedSceneValue(\.settingUpAway, $settingUpAway)
+        .sheet(isPresented: $settingUpAway) {
+            AwaySetup(phone: phone) { await manager.refreshAway() }
+        }
         // with nothing picked, open on where the mac is rather than the default spot
         .onChange(of: mac.coordinate == nil) {
             if current == nil, let c = mac.coordinate { fly(to: c) }
         }
     }
 
+    // MARK: panel
+
+    /// one sheet of glass with plain fills inside, like apple maps, apple's advice is to never stack glass on glass
+    private var panel: some View {
+        GlassEffectContainer(spacing: 8) {
+            VStack(alignment: .leading, spacing: 8) {
+                VStack(spacing: 12) {
+                    header
+                    IconSwitch(selection: $mode, items: [(.spot, "Spot", "mappin"),
+                                                         (.route, "Route", "point.topleft.down.to.point.bottomright.curvepath"),
+                                                         (.draw, "Draw", "scribble"),
+                                                         (.wander, "Wander", "figure.walk.motion")])
+                    // sized by the route layout, the tallest, so the panel keeps its size when switching
+                    routeBody
+                        .opacity(mode == .route ? 1 : 0)
+                        .allowsHitTesting(mode == .route)
+                        .accessibilityHidden(mode != .route)
+                        .overlay {
+                            if mode == .draw { drawBody } else if mode != .route { spotBody }
+                        }
+                }
+                .padding(14)
+                .glassEffect(.regular, in: .rect(cornerRadius: 26))
+
+                if phone?.developerMode == false {
+                    warning("Turn on Developer Mode on the iPhone: Settings › Privacy & Security › Developer Mode. Not there? Unlock the iPhone, then close Settings and open it again.",
+                            icon: "wrench.and.screwdriver.fill")
+                }
+                if !Engine.installed {
+                    warning("The app is missing its engine. Download changemylocation again.", icon: "exclamationmark.triangle.fill")
+                }
+            }
+        }
+        .frame(width: panelWidth)
+        .animation(.spring(duration: 0.35), value: phone?.holding)
+    }
+
+    private var header: some View {
+        VStack(spacing: 2) {
+            Text(phone?.name ?? "No iPhone").font(.system(size: 13, weight: .semibold))
+            HStack(spacing: 4) {
+                if phone?.holding == true {
+                    Image(systemName: "location.fill")
+                        .foregroundStyle(.macBlueText)
+                        .help("Holding a location")
+                        .accessibilityLabel("Holding a location")
+                }
+                Text(phone == nil && Engine.installed ? "Plug it in, or unlock it on this Wi-Fi" : manager.statusText)
+                    .foregroundStyle(.secondary)
+            }
+            .font(.system(size: 11, weight: .medium))
+        }
+        .lineLimit(1)
+        .frame(maxWidth: .infinity)
+    }
+
+    /// everything on top of the map, apart from body, which the compiler gives up on when it gets longer
+    @ViewBuilder private var floating: some View {
+        panel
+            .padding(8)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+
+        VStack(spacing: 8) {
+            MapZoomStepper(scope: mapScope)
+            MapPitchToggle(scope: mapScope)
+                .frame(width: 36, height: 36)
+                .glassEffect(.regular.interactive(), in: .circle)
+            MapCompass(scope: mapScope)
+        }
+        .mapControlVisibility(.visible)
+        .padding(8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+
+        ZStack {
+            if manager.phones.count > 1 { tabBar.transition(.opacity) }
+        }
+        .padding(.top, 20)
+        .padding(.leading, 20)
+        .padding(.trailing, 56)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .animation(.spring(duration: 0.4), value: manager.phones.count)
+
+        VStack(spacing: 12) {
+            searchArea
+            if let phone, !phone.message.isEmpty { notice(phone) }
+        }
+        .padding(.top, 66)
+        .padding(.horizontal, 56)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+
     // MARK: tabs
 
+    /// only there with more than one iphone, the panel names the picked one either way
     private var tabBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             GlassEffectContainer(spacing: 8) {
                 HStack(spacing: 8) {
-                    if manager.phones.isEmpty {
-                        Label("No iPhones connected", systemImage: "iphone.slash")
-                            .font(.system(size: 13))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .glassEffect(.regular, in: .capsule)
-                    }
                     ForEach(manager.phones) { p in
                         tab(for: p)
                     }
@@ -847,8 +1159,6 @@ struct ContentView: View {
                 .padding(.vertical, 2)
             }
         }
-        // leave room for the window's traffic-light buttons
-        .padding(.leading, 60)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
@@ -863,7 +1173,7 @@ struct ContentView: View {
                 if p.holding {
                     Image(systemName: "location.fill")
                         .font(.system(size: 10))
-                        .foregroundStyle(isSelected ? Color.white : Color.blue)
+                        .foregroundStyle(isSelected ? Color.white : Color.macBlueText)
                 }
             }
             .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
@@ -874,456 +1184,281 @@ struct ContentView: View {
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .glassEffect(isSelected ? .regular.tint(.blue).interactive() : .regular.interactive(), in: .capsule)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .glassEffect(isSelected ? .regular.tint(.macBlue).interactive() : .regular.interactive(), in: .capsule)
     }
 
     // MARK: search
 
     private var searchArea: some View {
-        GlassEffectContainer(spacing: 10) {
-            VStack(spacing: 10) {
-                HStack(spacing: 10) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    TextField("Search an address, place, or \"lat, lon\"", text: $query)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 15))
-                        .focused($searchFocused)
-                        .onSubmit { Task { await search() } }
-                    if searching {
-                        ProgressView().controlSize(.small)
-                    } else if !query.isEmpty {
-                        Button { query = ""; results = [] } label: {
-                            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-                .glassEffect(.regular.interactive(), in: .capsule)
-
-                if !results.isEmpty {
-                    VStack(spacing: 0) {
-                        ForEach(results) { place in
-                            Button { choose(place) } label: {
-                                HStack(spacing: 12) {
-                                    Image(systemName: "mappin.circle.fill")
-                                        .font(.title2)
-                                        .foregroundStyle(.red)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(place.name).font(.system(size: 14, weight: .semibold))
-                                        if !place.subtitle.isEmpty {
-                                            Text(place.subtitle).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
-                                        }
-                                    }
-                                    Spacer()
-                                }
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 10)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            if place != results.last { Divider().padding(.leading, 52) }
-                        }
-                    }
-                    .glassEffect(.regular, in: .rect(cornerRadius: 22))
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-                }
-            }
-        }
-        .frame(maxWidth: 520)
-        .animation(.spring(duration: 0.3), value: results)
-    }
-
-    // MARK: bottom panel
-
-    private var bottomPanel: some View {
-        GlassEffectContainer(spacing: 14) {
-            VStack(alignment: .leading, spacing: 10) {
-                statusPill
-                card
-
-                if phone?.developerMode == false {
-                    pill("Turn on Developer Mode on the iPhone: Settings › Privacy & Security › Developer Mode. Not there? Unlock the iPhone, then close Settings and open it again.",
-                         icon: "wrench.and.screwdriver.fill", color: .orange)
-                }
-                if !Engine.installed {
-                    pill("The app is missing its engine. Download changemylocation again.", icon: "exclamationmark.triangle.fill", color: .orange)
-                }
-            }
-        }
-        .frame(maxWidth: 400)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .animation(.spring(duration: 0.35), value: phone?.message)
-        .animation(.spring(duration: 0.35), value: phone?.holding)
-    }
-
-    private var statusPill: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "iphone")
-                .foregroundStyle(.secondary)
-            Text(phone.map { "\($0.name) · \(manager.statusText)" } ?? manager.statusText)
-                .lineLimit(1)
-            if let phone {
-                Button { settingUpAway = true } label: {
-                    Image(systemName: "network")
-                        .foregroundStyle(phone.awayAddress == nil ? Color.secondary : Color.blue)
-                        .contentShape(Rectangle())
+        HStack(spacing: 10) {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+            TextField("Search an address, place, or \"lat, lon\"", text: $query)
+                .textFieldStyle(.plain)
+                .font(.system(size: 15))
+                .focused($searchFocused)
+                .onSubmit { Task { await search() } }
+                .onExitCommand { query = "" }
+            if finder.looking {
+                ProgressView().controlSize(.small)
+            } else if !query.isEmpty {
+                Button { query = "" } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
-                .help("Use away from home")
-                .accessibilityLabel("Use away from home")
-                .popover(isPresented: $settingUpAway, arrowEdge: .top) {
-                    AwaySetup(phone: phone) { await manager.refreshAway() }
-                }
+                .accessibilityLabel("Clear")
             }
         }
-        .font(.system(size: 13, weight: .medium, design: .rounded))
         .padding(.horizontal, 16)
-        .frame(minHeight: 42)
-        .glassEffect(.regular, in: .capsule)
+        .padding(.vertical, 12)
+        .glassEffect(.regular.interactive(), in: .capsule)
+        // floats over the map, a list in the column would push the notice down
+        .overlay(alignment: .top) { searchResults.offset(y: 56) }
+        .frame(maxWidth: 520)
+        .animation(.spring(duration: 0.3), value: finder.found.map(\.id))
+        .zIndex(1)
     }
 
-    /// a full-width switch, the mac's own segmented picker won't stretch to the card
-    private func segmented<T: Hashable>(_ selection: Binding<T>, _ items: [(T, String, String)]) -> some View {
-        HStack(spacing: 2) {
-            ForEach(items, id: \.0) { item in
-                let on = selection.wrappedValue == item.0
-                Button {
-                    withAnimation(.snappy(duration: 0.25)) { selection.wrappedValue = item.0 }
-                } label: {
-                    Label(item.1, systemImage: item.2)
-                        .font(.system(size: 13, weight: on ? .semibold : .medium, design: .rounded))
-                        .foregroundStyle(on ? Color.white : Color.primary)
-                        .frame(maxWidth: .infinity, minHeight: 30)
-                        .background { if on { Capsule().fill(Color.blue.gradient) } }
-                        .contentShape(Capsule())
+    @ViewBuilder private var searchResults: some View {
+        if !finder.found.isEmpty {
+            placeRows(finder.found, pick: choose)
+                .padding(.vertical, 4)
+                .glassEffect(.regular, in: .rect(cornerRadius: 22))
+                .transition(.opacity)
+        }
+    }
+
+    private func placeList(_ places: [Found], pick: @escaping (Found) -> Void) -> some View {
+        placeRows(places, pick: pick).background(.quaternary, in: .rect(cornerRadius: 14))
+    }
+
+    private func placeRows(_ places: [Found], pick: @escaping (Found) -> Void) -> some View {
+        VStack(spacing: 0) {
+            ForEach(places) { place in
+                Button { pick(place) } label: {
+                    HStack(spacing: 10) {
+                        Badge(icon: "mappin", color: Badge.red, size: 22)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(place.title).font(.system(size: 13, weight: .medium))
+                            if !place.subtitle.isEmpty {
+                                Text(place.subtitle).font(.system(size: 11)).foregroundStyle(.secondary)
+                            }
+                        }
+                        .lineLimit(1)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: 44)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                if place.id != places.last?.id { Divider().padding(.leading, 42) }
             }
         }
-        .padding(3)
-        .background(Capsule().fill(.quaternary))
     }
 
-    /// one card for every mode, sized by the route layout, the tallest, so it keeps its size when switching
-    private var card: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            segmented($mode, [(.spot, "Spot", "mappin"),
-                              (.route, "Route", "point.topleft.down.to.point.bottomright.curvepath"),
-                              (.draw, "Draw", "scribble"),
-                              (.wander, "Wander", "figure.walk.motion")])
-            routeBody
-                .opacity(mode == .route ? 1 : 0)
-                .allowsHitTesting(mode == .route)
-                .overlay(alignment: .top) {
-                    if mode == .draw { drawBody } else if mode != .route { spotBody }
-                }
-        }
-        .padding(18)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 34, style: .continuous))
-    }
+    // MARK: spot and wander
 
     private var spotBody: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .top, spacing: 14) {
-                ZStack {
-                    Circle().fill(.blue.gradient)
-                    Image(systemName: mode == .wander ? "figure.walk.motion" : phone?.holding == true ? "location.fill" : "mappin")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .contentTransition(.symbolEffect(.replace))
-                }
-                .frame(width: 46, height: 46)
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(current?.name ?? "No location selected")
-                        .font(.system(size: 19, weight: .bold, design: .rounded))
+        VStack(spacing: 12) {
+            HStack(alignment: .top, spacing: 10) {
+                Badge(icon: mode == .wander ? "figure.walk.motion" : phone?.holding == true ? "location.fill" : "mappin",
+                      color: .macBlue, size: 30)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(current?.name ?? "No Location Selected")
+                        .font(.system(size: 15, weight: .semibold))
                         .lineLimit(1)
                     if let current {
                         if !current.subtitle.isEmpty {
                             Text(current.subtitle)
-                                .font(.system(size: 13, design: .rounded))
+                                .font(.system(size: 12))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(2)
                         }
                         Text(current.coordinate.text(6))
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(.tertiary)
+                            .font(.system(size: 11).monospacedDigit())
+                            .foregroundStyle(.secondary)
                             .textSelection(.enabled)
                     } else {
                         Text("Click the map or search above.")
-                            .font(.system(size: 13, design: .rounded))
+                            .font(.system(size: 12))
                             .foregroundStyle(.secondary)
                     }
                 }
                 Spacer(minLength: 0)
             }
+            .padding(12)
+            .background(.quaternary, in: .rect(cornerRadius: 14))
 
-            Spacer(minLength: 18)
-            HStack(spacing: 10) {
-                Button {
-                    guard let c = current?.coordinate else { return }
-                    if mode == .wander { wanderAround(c) } else { setLocation(c) }
-                } label: {
-                    HStack(spacing: 8) {
-                        if phone?.busy == true {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Image(systemName: mode == .wander ? "figure.walk.motion" : "location.fill")
-                        }
-                        Text(mode == .wander ? "Start Wandering" : "Set Location")
+            if mode == .wander {
+                radiusRow
+            }
+            Spacer(minLength: 0)
+            if mode == .wander {
+                actions("Start Wandering", icon: "figure.walk.motion", ready: current != nil) {
+                    if let c = current?.coordinate { wanderAround(c) }
+                }
+            } else {
+                actions("Set Location", icon: "location.fill", ready: current != nil) {
+                    if let c = current?.coordinate { setLocation(c) }
+                }
+            }
+        }
+    }
+
+    /// spread out like the speed slider, so small circles are easy to pick
+    private var radiusRow: some View {
+        let us = Self.speedUnit.name == "mph"
+        let feet = 3.28084, low = us ? 30.0 : 10, high = us ? 1500.0 : 500
+        let shown = us ? wanderRadius * feet : wanderRadius
+        let value = Binding<Double>(
+            get: { log(shown / low) / log(high / low) },
+            set: {
+                let picked = low * pow(high / low, $0), step = picked < 100 ? 5.0 : 10
+                wanderRadius = (picked / step).rounded() * step / (us ? feet : 1)
+            })
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("Wanders within the radius.")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                Slider(value: value, in: 0...1) { dragging in
+                    guard !dragging, let c = current?.coordinate else { return }
+                    // the whole circle, with some map around it
+                    let across = wanderRadius * 3
+                    withAnimation(.easeInOut(duration: 0.5)) {
+                        camera = .region(MKCoordinateRegion(center: c, latitudinalMeters: across, longitudinalMeters: across))
                     }
-                    .font(.system(size: 15, weight: .semibold, design: .rounded))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 6)
                 }
-                .buttonStyle(.glassProminent)
-                .buttonBorderShape(.capsule)
-                .controlSize(.large)
-                .tint(.blue)
-                .disabled(current == nil || !canAct)
+                .controlSize(.small)
+                .accessibilityLabel("Radius")
+                Text("\(Int(us ? (shown / 5).rounded() * 5 : shown.rounded())) \(us ? "ft" : "m")")
+                    .font(.system(size: 12, weight: .medium))
+                    .monospacedDigit()
+                    .frame(minWidth: 54, alignment: .trailing)
+            }
+        }
+        .padding(.horizontal, 4)
+    }
 
-                pauseButton
-
-                Button(action: reset) {
-                    Image(systemName: "arrow.counterclockwise")
-                        .font(.system(size: 16, weight: .semibold))
-                        .frame(width: 30, height: 30)
+    /// the mode's main button, the only blue one, then pause and reset
+    private func actions(_ title: String, icon: String, ready: Bool, action: @escaping () -> Void) -> some View {
+        HStack(spacing: 8) {
+            Button(action: action) {
+                HStack(spacing: 6) {
+                    if phone?.busy == true {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: icon)
+                    }
+                    Text(title)
                 }
-                .buttonStyle(.glass)
-                .buttonBorderShape(.circle)
-                .controlSize(.large)
-                .help("Reset to real GPS")
+                .font(.system(size: 13, weight: .semibold))
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .buttonBorderShape(.capsule)
+            .tint(.macBlue)
+            .disabled(!ready || !canAct)
+
+            // shows while the phone is on a route or wandering, or paused part way
+            if let phone, phone.paused != nil || phone.trip?.moving(at: now) == true {
+                let paused = phone.paused != nil
+                round(paused ? "play.fill" : "pause.fill", paused ? "Keep going from where it stopped" : "Stop moving here for now") {
+                    Task { if paused { await phone.resume() } else { await phone.pause() } }
+                }
                 .disabled(!canAct)
             }
+
+            round("arrow.counterclockwise", "Reset to real GPS", action: reset)
+                .disabled(!canAct)
         }
+        .controlSize(.extraLarge)
     }
 
-    /// shows while the phone is on a route or wandering, or paused part way
-    @ViewBuilder private var pauseButton: some View {
-        if let phone, phone.paused != nil || phone.trip?.moving(at: now) == true {
-            let paused = phone.paused != nil
-            Button {
-                Task { if paused { await phone.resume() } else { await phone.pause() } }
-            } label: {
-                Image(systemName: paused ? "play.fill" : "pause.fill")
-                    .font(.system(size: 16, weight: .semibold))
-                    .frame(width: 30, height: 30)
-                    .contentTransition(.symbolEffect(.replace))
-            }
-            .buttonStyle(.glass)
-            .buttonBorderShape(.circle)
-            .controlSize(.large)
-            .help(paused ? "Keep going from where it stopped" : "Stop moving here for now")
-            .disabled(!canAct)
+    private func round(_ icon: String, _ name: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 13, weight: .semibold))
+                .contentTransition(.symbolEffect(.replace))
         }
+        .buttonStyle(.bordered)
+        .buttonBorderShape(.circle)
+        .help(name)
+        .accessibilityLabel(name)
     }
+
+    // MARK: route and draw
 
     private var routeBody: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            VStack(spacing: 4) {
-                ForEach(stops.indices, id: \.self) { i in
-                    stopRow(i)
-                    if i == editing && !stopResults.isEmpty { stopResultList }
-                }
-                Button(action: addStop) {
-                    Label("Add Stop", systemImage: "plus.circle.fill")
-                        .font(.system(size: 12, weight: .semibold, design: .rounded))
-                        .foregroundStyle(.blue)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 2)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(stops.count >= maxStops || destination == nil)
-                .opacity(stops.count >= maxStops || destination == nil ? 0.4 : 1)
+        VStack(spacing: 12) {
+            // scrolls once there are too many stops to fit
+            if stops.count > 4 {
+                ScrollView { stopList }
+                    .frame(height: 210)
+                    .clipShape(.rect(cornerRadius: 14))
+            } else {
+                stopList
             }
-
-            segmented($travel, [(.walk, "Walk", Travel.walk.icon), (.drive, "Drive", Travel.drive.icon)])
-
-            speedRow
-
-            Group {
-                if routing {
-                    Label("Finding a route…", systemImage: "hourglass")
-                } else if let routeProblem {
-                    Label(routeProblem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                } else if !legs.isEmpty {
-                    Label(summary, systemImage: travel.icon)
-                } else {
-                    Label("Click the map or search to pick each stop.", systemImage: "hand.point.up.left")
-                }
-            }
-            .font(.system(size: 13, design: .rounded))
-            .foregroundStyle(.secondary)
-            .lineLimit(2)
-
-            HStack(spacing: 10) {
-                Button(action: startRoute) {
-                    HStack(spacing: 8) {
-                        if phone?.busy == true {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Image(systemName: "play.fill")
-                        }
-                        Text("Start Route")
-                    }
-                    .font(.system(size: 15, weight: .semibold, design: .rounded))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 6)
-                }
-                .buttonStyle(.glassProminent)
-                .buttonBorderShape(.capsule)
-                .controlSize(.large)
-                .tint(.blue)
-                .disabled(legs.isEmpty || routing || !canAct)
-
-                pauseButton
-
-                Button(action: reset) {
-                    Image(systemName: "arrow.counterclockwise")
-                        .font(.system(size: 16, weight: .semibold))
-                        .frame(width: 30, height: 30)
-                }
-                .buttonStyle(.glass)
-                .buttonBorderShape(.circle)
-                .controlSize(.large)
-                .help("Stop and reset to real GPS")
-                .disabled(!canAct)
-            }
+            travelRow
+            tripCard
+            actions("Start Route", icon: "play.fill", ready: !legs.isEmpty && !routing, action: startRoute)
         }
     }
 
-    private var drawBody: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top, spacing: 14) {
-                ZStack {
-                    Circle().fill(.blue.gradient)
-                    Image(systemName: "scribble")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(.white)
+    private var stopList: some View {
+        VStack(spacing: 0) {
+            ForEach(stops.indices, id: \.self) { i in
+                stopRow(i)
+                if i == editing && !stopFinder.found.isEmpty {
+                    placeList(stopFinder.found, pick: chooseStop).padding([.horizontal, .bottom], 8)
                 }
-                .frame(width: 46, height: 46)
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(path.count > 1 ? "Your path" : "Draw a path")
-                        .font(.system(size: 19, weight: .bold, design: .rounded))
-                    if path.count > 1 {
-                        Text(summary)
-                            .font(.system(size: 13, design: .rounded))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                    }
-                }
-                Spacer(minLength: 0)
+                Divider().padding(.leading, 40)
             }
-
-            HStack(spacing: 8) {
-                segmented($penDown, [(true, "Draw", "pencil.tip"), (false, "Move Map", "hand.draw")])
-                Button {
-                    strokes.removeLast()
-                } label: {
-                    Image(systemName: "arrow.uturn.backward")
-                        .font(.system(size: 13, weight: .semibold))
-                        .frame(width: 22, height: 22)
+            let full = stops.count >= maxStops || destination == nil
+            Button(action: addStop) {
+                HStack(spacing: 10) {
+                    Badge(icon: "plus", color: .macBlue)
+                    Text("Add Stop").foregroundStyle(.macBlueText)
+                    Spacer(minLength: 0)
                 }
-                .buttonStyle(.glass)
-                .buttonBorderShape(.circle)
-                .help("Undo the last bit you drew")
-                .disabled(strokes.isEmpty)
-                Button {
-                    strokes = []
-                } label: {
-                    Image(systemName: "trash")
-                        .font(.system(size: 13, weight: .semibold))
-                        .frame(width: 22, height: 22)
-                }
-                .buttonStyle(.glass)
-                .buttonBorderShape(.circle)
-                .help("Clear the path and start again")
-                .disabled(strokes.isEmpty)
+                .font(.system(size: 13, weight: .medium))
+                .padding(.horizontal, 10)
+                .frame(height: 38)
+                .contentShape(Rectangle())
             }
-
-            segmented($travel, [(.walk, "Walk", Travel.walk.icon), (.drive, "Drive", Travel.drive.icon)])
-
-            speedRow
-
-            Spacer(minLength: 0)
-
-            HStack(spacing: 10) {
-                Button(action: startPath) {
-                    HStack(spacing: 8) {
-                        if phone?.busy == true {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Image(systemName: "play.fill")
-                        }
-                        Text("Start Path")
-                    }
-                    .font(.system(size: 15, weight: .semibold, design: .rounded))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 6)
-                }
-                .buttonStyle(.glassProminent)
-                .buttonBorderShape(.capsule)
-                .controlSize(.large)
-                .tint(.blue)
-                .disabled(path.count < 2 || !canAct)
-
-                pauseButton
-
-                Button(action: reset) {
-                    Image(systemName: "arrow.counterclockwise")
-                        .font(.system(size: 16, weight: .semibold))
-                        .frame(width: 30, height: 30)
-                }
-                .buttonStyle(.glass)
-                .buttonBorderShape(.circle)
-                .controlSize(.large)
-                .help("Stop and reset to real GPS")
-                .disabled(!canAct)
-            }
+            .buttonStyle(.plain)
+            .disabled(full)
+            .opacity(full ? 0.4 : 1)
         }
+        .background(.quaternary, in: .rect(cornerRadius: 14))
     }
 
     private func stopRow(_ i: Int) -> some View {
         let place = stops[i]
         let active = editing == i
         let first = i == 0, last = i == stops.count - 1
-        return HStack(spacing: 12) {
+        let name = first ? "Start" : last ? "Destination" : "Stop \(i)"
+        return HStack(spacing: 10) {
+            Badge(icon: first ? "figure.walk" : last ? "flag.fill" : "\(i)", color: first ? Badge.green : last ? Badge.red : Badge.orange)
             Group {
-                if first || last {
-                    Image(systemName: first ? "circle.circle.fill" : "flag.circle.fill")
-                        .foregroundStyle(first ? .green : .red)
-                } else {
-                    Image(systemName: "\(i).circle.fill").foregroundStyle(.orange)
-                }
-            }
-            .font(.system(size: 22))
-            VStack(alignment: .leading, spacing: 1) {
-                Text(first ? "From" : last ? "To" : "Stop \(i)")
-                    .font(.system(size: 11, weight: .semibold, design: .rounded))
-                    .foregroundStyle(.secondary)
                 if active {
                     // type a place right here, or click the map
-                    TextField(place?.name ?? "Type a place or click the map", text: $stopQuery)
+                    TextField(place?.name ?? name, text: $stopQuery)
                         .textFieldStyle(.plain)
-                        .font(.system(size: 14, weight: .semibold, design: .rounded))
                         .focused($stopFocused)
                         .onSubmit { Task { await searchStop() } }
+                        .accessibilityLabel(name)
                 } else {
-                    Text(place?.name ?? "Not set")
-                        .font(.system(size: 14, weight: .semibold, design: .rounded))
+                    Text(place?.name ?? name)
                         .foregroundStyle(place == nil ? .secondary : .primary)
                         .lineLimit(1)
                 }
             }
+            .font(.system(size: 13, weight: .medium))
             Spacer(minLength: 0)
-            if active && stopSearching {
-                ProgressView().controlSize(.small)
+            if active && stopFinder.looking {
+                ProgressView().controlSize(.mini)
             }
             if !first && !last {
                 Button { removeStop(i) } label: {
@@ -1331,71 +1466,66 @@ struct ContentView: View {
                 }
                 .buttonStyle(.plain)
                 .help("Remove this stop")
+                .accessibilityLabel("Remove this stop")
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(active ? Color.blue.opacity(0.15) : .clear))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(active ? Color.blue.opacity(0.6) : .clear))
+        .padding(.horizontal, 10)
+        .frame(height: 38)
+        // the stop the next click fills in
+        .background { if active { RoundedRectangle(cornerRadius: 10).fill(.quaternary).padding(3) } }
         .contentShape(Rectangle())
         .onTapGesture {
             editing = i
             stopFocused = true
         }
+        .help(name)
     }
 
-    /// places found for what was typed into a stop
-    private var stopResultList: some View {
-        VStack(spacing: 0) {
-            ForEach(stopResults) { found in
-                Button {
-                    put(found)
-                    fly(to: found.coordinate)
-                } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: "mappin.circle.fill").foregroundStyle(.red)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(found.name).font(.system(size: 13, weight: .semibold))
-                            if !found.subtitle.isEmpty {
-                                Text(found.subtitle).font(.system(size: 11)).foregroundStyle(.secondary)
-                            }
-                        }
-                        .lineLimit(1)
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
+    private var drawBody: some View {
+        VStack(spacing: 12) {
+            travelRow
+            tripCard
+            Spacer(minLength: 0)
+            actions("Start Path", icon: "play.fill", ready: path.count > 1, action: startPath)
         }
-        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.quaternary.opacity(0.5)))
+        .background {
+            // command or control z takes back the last bit, unless it's typing in the search box that should go back
+            ForEach([EventModifiers.command, .control], id: \.rawValue) { key in
+                Button("") { strokes.removeLast() }
+                    .keyboardShortcut("z", modifiers: key)
+            }
+            .disabled(strokes.isEmpty || searchFocused && !query.isEmpty)
+            .opacity(0)
+            .accessibilityHidden(true)
+        }
     }
 
-    /// a slider from a slow walk to a fast drive, spread out so the walking end isn't cramped
-    private var speedRow: some View {
+    /// walk or drive, then a slider from a slow walk to a fast drive, spread out so the walking end isn't cramped
+    private var travelRow: some View {
         let unit = Self.speedUnit
         let top = unit.top
         let value = Binding<Double>(
             get: { log(max(1, speed * unit.factor)) / log(top) },
             set: { customSpeed = max(1, pow(top, $0).rounded()) / unit.factor })
-        return HStack(spacing: 10) {
-            Image(systemName: "gauge.with.dots.needle.50percent")
-                .foregroundStyle(.secondary)
-            Slider(value: value, in: 0...1)
-                .controlSize(.small)
-            Text("\(Int((speed * unit.factor).rounded())) \(unit.name)")
-                .font(.system(size: 13, weight: .semibold, design: .rounded))
-                .monospacedDigit()
-                .frame(minWidth: 62, alignment: .trailing)
-            Button("Auto") { customSpeed = nil }
-                .buttonStyle(.plain)
-                .font(.system(size: 12, weight: .semibold, design: .rounded))
-                .foregroundStyle(.blue)
-                .opacity(customSpeed == nil ? 0 : 1)
-                .disabled(customSpeed == nil)
-                .help("Go at the usual \(travel.verb) pace")
+        return VStack(spacing: 10) {
+            IconSwitch(selection: $travel, items: [(.walk, "Walk", Travel.walk.icon), (.drive, "Drive", Travel.drive.icon)])
+            HStack(spacing: 8) {
+                Slider(value: value, in: 0...1)
+                    .controlSize(.small)
+                    .accessibilityLabel("Speed")
+                Text("\(Int((speed * unit.factor).rounded())) \(unit.name)")
+                    .font(.system(size: 12, weight: .medium))
+                    .monospacedDigit()
+                    .frame(minWidth: 54, alignment: .trailing)
+                if customSpeed != nil {
+                    Button("Auto") { customSpeed = nil }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.macBlueText)
+                        .help("Go at the usual \(travel.verb) pace")
+                }
+            }
+            .padding(.horizontal, 4)
         }
     }
 
@@ -1403,23 +1533,54 @@ struct ContentView: View {
     private static let speedUnit: (name: String, factor: Double, top: Double) =
         Locale.current.measurementSystem == .us ? ("mph", 2.23694, 200) : ("km/h", 3.6, 300)
 
-    private var summary: String {
-        let distance = mode == .draw ? pathLength : distance
-        let length = Measurement(value: distance, unit: UnitLength.meters)
-            .formatted(.measurement(width: .abbreviated, usage: .road))
-        let time = Duration.seconds(max(60, distance / speed))
-            .formatted(.units(allowed: [.hours, .minutes], width: .abbreviated))
-        return "\(length) · \(time) \(travel.verb)"
+    /// how long and how far, outlined once it's ready to start, like the picked route in apple maps
+    private var tripCard: some View {
+        let ready = mode == .draw ? path.count > 1 : !legs.isEmpty && !routing && routeProblem == nil
+        return HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                if ready {
+                    let metres = mode == .draw ? pathLength : distance
+                    Text(Duration.seconds(max(60, metres / speed)).formatted(.units(allowed: [.hours, .minutes], width: .abbreviated)))
+                        .font(.system(size: 17, weight: .semibold))
+                    Text("\(Measurement(value: metres, unit: UnitLength.meters).formatted(.measurement(width: .abbreviated, usage: .road))) · \(travel.verb)")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                } else if mode == .draw {
+                    hint("Draw a path")
+                } else if routing {
+                    hint("Finding a route…")
+                } else if let routeProblem {
+                    hint(routeProblem)
+                } else {
+                    hint("Click the map or type a place for each stop.")
+                }
+            }
+            Spacer(minLength: 0)
+            if mode == .draw && !strokes.isEmpty {
+                Group {
+                    round("arrow.uturn.backward", "Undo the last bit you drew") { strokes.removeLast() }
+                    round("trash", "Clear the path and start again") { strokes = [] }
+                }
+                .controlSize(.large)
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 54)
+        .background(.quaternary, in: .rect(cornerRadius: 14))
+        .overlay { if ready { RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(.macBlue, lineWidth: 2) } }
     }
 
-    private func pill(_ text: String, icon: String, color: Color) -> some View {
+    private func hint(_ text: String) -> some View {
+        Text(text).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(2)
+    }
+
+    private func warning(_ text: String, icon: String) -> some View {
         Label(text, systemImage: icon)
-            .font(.system(size: 12, weight: .medium, design: .rounded))
-            .foregroundStyle(color)
-            .lineLimit(3)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 9)
-            .glassEffect(.regular, in: .capsule)
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(.orange)
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .glassEffect(.regular, in: .rect(cornerRadius: 20))
             .transition(.blurReplace)
     }
 
@@ -1434,7 +1595,7 @@ struct ContentView: View {
     }
 
     private func wanderAround(_ c: CLLocationCoordinate2D) {
-        if let phone { Task { if await phone.wander(around: c) { askForStarOnce() } } }
+        if let phone { Task { if await phone.wander(around: c, radius: wanderRadius) { askForStarOnce() } } }
     }
 
     /// once ever, a moment after the first location change that worked
@@ -1454,7 +1615,7 @@ struct ContentView: View {
             Image(systemName: phone.messageIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
                 .foregroundStyle(phone.messageIsError ? .orange : .green)
         }
-        .font(.system(size: 13, weight: .semibold, design: .rounded))
+        .font(.system(size: 13, weight: .semibold))
         .lineLimit(5)
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -1471,7 +1632,7 @@ struct ContentView: View {
     }
 
     private func pointerCoordinate(_ proxy: MapProxy) -> CLLocationCoordinate2D? {
-        pointer.flatMap { proxy.convert($0, from: .local) }
+        pointer.flatMap { proxy.convert($0, from: .global) }
     }
 
     private func setCurrent(_ place: Place) {
@@ -1480,13 +1641,14 @@ struct ContentView: View {
 
     /// a picked or searched place goes to the spot, or to the stop being edited
     private func put(_ place: Place) {
+        finder.clear()
         // searching while drawing only moves the map there, the path is drawn by hand
         if mode == .draw { return }
         guard mode == .route else { return setCurrent(place) }
         let i = min(editing, stops.count - 1)
         stops[i] = place
         stopQuery = ""
-        stopResults = []
+        stopFinder.clear()
         // move on to the next empty stop, the last one stays picked so clicks keep moving the destination
         if let next = stops.indices.first(where: { stops[$0] == nil }) { editing = next } else { editing = i }
         Task { await planRoute() }
@@ -1544,6 +1706,7 @@ struct ContentView: View {
             return
         }
         legs = found
+        guard mode == .route else { return }
         let box = found.dropFirst().reduce(found[0].polyline.boundingMapRect) { $0.union($1.polyline.boundingMapRect) }
         withAnimation(.easeInOut(duration: 0.8)) {
             camera = .rect(box.insetBy(dx: -box.width * 0.25 - 400, dy: -box.height * 0.25 - 400))
@@ -1619,19 +1782,11 @@ struct ContentView: View {
         let text = query.trimmingCharacters(in: .whitespaces)
         guard !text.isEmpty else { return }
         if let c = parseCoordinate(text) {
-            results = []
             pick(c)
             fly(to: c)
             return
         }
-        searching = true
-        defer { searching = false }
-        let request = MKLocalSearch.Request()
-        request.naturalLanguageQuery = text
-        let items = (try? await MKLocalSearch(request: request).start().mapItems) ?? []
-        results = items.prefix(6).map {
-            Place(name: $0.name ?? text, subtitle: describe($0), coordinate: $0.location.coordinate)
-        }
+        _ = await finder.search(text)
     }
 
     /// what was typed into a stop, a "lat, lon" goes straight in, anything else is looked up
@@ -1644,31 +1799,35 @@ struct ContentView: View {
             return
         }
         let typed = editing
-        stopSearching = true
-        defer { stopSearching = false }
-        let request = MKLocalSearch.Request()
-        request.naturalLanguageQuery = text
-        let items = (try? await MKLocalSearch(request: request).start().mapItems) ?? []
         // moved on to another stop while apple was looking
-        guard editing == typed, stopQuery.trimmingCharacters(in: .whitespaces) == text else { return }
-        let found = items.prefix(4).map {
-            Place(name: $0.name ?? text, subtitle: describe($0), coordinate: $0.location.coordinate)
-        }
+        guard let found = await stopFinder.search(text), editing == typed else { return }
         // one clear answer goes straight in
         if found.count == 1 {
             put(found[0])
             fly(to: found[0].coordinate)
-        } else {
-            stopResults = found
-            if found.isEmpty { routeProblem = "Couldn't find \"\(text)\"." }
+        } else if found.isEmpty {
+            routeProblem = "Couldn't find \"\(text)\"."
         }
     }
 
-    private func choose(_ place: Place) {
-        put(place)
-        results = []
+    private func choose(_ found: Found) {
         searchFocused = false
-        fly(to: place.coordinate)
+        Task {
+            guard let place = await finder.locate(found) else { return }
+            finder.clear()
+            // typed coordinates get their address looked up like a click on the map
+            if found.suggestion == nil, place.subtitle.isEmpty { pick(place.coordinate) } else { put(place) }
+            fly(to: place.coordinate)
+        }
+    }
+
+    private func chooseStop(_ found: Found) {
+        let chosen = editing
+        Task {
+            guard let place = await stopFinder.locate(found), editing == chosen else { return }
+            if found.suggestion == nil, place.subtitle.isEmpty { pick(place.coordinate) } else { put(place) }
+            fly(to: place.coordinate)
+        }
     }
 
     /// selects a raw coordinate and fills in its address in the background
@@ -1687,59 +1846,70 @@ struct ContentView: View {
 
 /// sets a phone up to be reached over tailscale, once, while it's here
 struct AwaySetup: View {
-    let phone: Phone
+    let phone: Phone?
     let changed: () async -> Void
     @State private var address = ""
     @State private var working = false
     @State private var problem: String?
+    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Use away from home").font(.system(size: 15, weight: .bold, design: .rounded))
-            if let saved = phone.awayAddress {
-                Label("\(phone.name) is set up at \(saved)", systemImage: "checkmark.circle.fill")
-                    .symbolRenderingMode(.multicolor)
-                Text("Keep this Mac on and awake. The iPhone needs Tailscale connected and Wi-Fi, mobile data alone doesn't work.")
-                    .foregroundStyle(.secondary)
-                Button("Remove", role: .destructive) {
-                    Task {
-                        await phone.forgetAway()
-                        await changed()
-                    }
-                }
-            } else {
-                Text("With Tailscale, this Mac can change the iPhone's location while it's on Wi-Fi somewhere else. Mobile data alone doesn't work.")
-                    .foregroundStyle(.secondary)
-                Text("1. Get [Tailscale](https://tailscale.com/download) on this Mac and the iPhone, with the same account.\n2. Connect it on both.\n3. Enter the iPhone's address from the Tailscale app.")
-                HStack {
-                    TextField("100.x.y.z", text: $address)
-                        .textFieldStyle(.roundedBorder)
-                        .onSubmit(setUp)
-                    Button("Set Up", action: setUp)
-                        .buttonStyle(.borderedProminent)
-                        .disabled(trimmed.isEmpty || working || phone.busy)
-                }
-                if working {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text("Pairing. Keep the iPhone unlocked.").foregroundStyle(.secondary)
-                    }
-                }
-                if let problem {
-                    Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                }
+            Text("Use Away From Home").font(.system(size: 15, weight: .bold))
+            if let phone { setup(phone) } else {
+                Text("Plug in the iPhone first, or put it on this Wi-Fi. Then open this again.").foregroundStyle(.secondary)
+            }
+            HStack {
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }
         }
-        .font(.system(size: 13, design: .rounded))
+        .font(.system(size: 13))
         .fixedSize(horizontal: false, vertical: true)
-        .padding(18)
-        .frame(width: 340, alignment: .leading)
+        .padding(20)
+        .frame(width: 380, alignment: .leading)
+    }
+
+    @ViewBuilder private func setup(_ phone: Phone) -> some View {
+        if let saved = phone.awayAddress {
+            Label("\(phone.name) is set up at \(saved)", systemImage: "checkmark.circle.fill")
+                .symbolRenderingMode(.multicolor)
+            Text("Keep this Mac on and awake. The iPhone needs Tailscale connected and Wi-Fi, mobile data alone doesn't work.")
+                .foregroundStyle(.secondary)
+            Button("Remove", role: .destructive) {
+                Task {
+                    await phone.forgetAway()
+                    await changed()
+                }
+            }
+        } else {
+            Text("With Tailscale, this Mac can change \(phone.name)'s location while it's on Wi-Fi somewhere else. Mobile data alone doesn't work.")
+                .foregroundStyle(.secondary)
+            Text("1. Get [Tailscale](https://tailscale.com/download) on this Mac and the iPhone, with the same account.\n2. Connect it on both.\n3. Enter the iPhone's address from the Tailscale app.")
+            HStack {
+                TextField("100.x.y.z", text: $address)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit(setUp)
+                Button("Set Up", action: setUp)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(trimmed.isEmpty || working || phone.busy)
+            }
+            if working {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Pairing. Keep the iPhone unlocked.").foregroundStyle(.secondary)
+                }
+            }
+            if let problem {
+                Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            }
+        }
     }
 
     private var trimmed: String { address.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private func setUp() {
-        guard !trimmed.isEmpty, !working, !phone.busy else { return }
+        guard let phone, !trimmed.isEmpty, !working, !phone.busy else { return }
         working = true
         problem = nil
         Task {
@@ -1747,6 +1917,20 @@ struct AwaySetup: View {
             working = false
             await changed()
         }
+    }
+}
+
+extension FocusedValues {
+    /// whether the front window shows the setup, so the menu can open it there
+    @Entry var settingUpAway: Binding<Bool>?
+}
+
+struct AwayMenuItem: View {
+    @FocusedValue(\.settingUpAway) private var settingUpAway
+
+    var body: some View {
+        Button("Use Away From Home…") { settingUpAway?.wrappedValue = true }
+            .disabled(settingUpAway == nil)
     }
 }
 
@@ -1785,6 +1969,7 @@ struct ChangeMyLocationApp: App {
         .commands {
             CommandGroup(after: .appInfo) {
                 Button("Check for Updates…") { updater.checkForUpdates(nil) }
+                AwayMenuItem()
             }
         }
     }

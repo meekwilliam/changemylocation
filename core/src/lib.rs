@@ -233,12 +233,13 @@ fn thin(points: &[(f64, f64)]) -> Vec<(f64, f64)> {
 
 /// walking pace while wandering, metres a second
 pub const WANDER_SPEED: f64 = 0.7;
-const WANDER_RADIUS_METRES: f64 = 40.0;
+/// how far wandering strays from its spot unless told otherwise
+pub const WANDER_RADIUS_METRES: f64 = 40.0;
 const WANDER_POINTS: usize = 1500;
 
-/// a slow random walk that stays within a small circle around the spot, to hand to `play_route`, it lasts hours
+/// a slow random walk that stays within `radius` metres of the spot, to hand to `play_route`, it lasts hours
 /// since the phone can't loop a route, short steps now and then read as pausing to look around
-pub fn wander_route(latitude: f64, longitude: f64) -> Vec<(f64, f64)> {
+pub fn wander_route(latitude: f64, longitude: f64, radius: f64) -> Vec<(f64, f64)> {
     let mut random = Random::new();
     // metres east and north of the spot
     let (mut x, mut y) = (0.0_f64, 0.0_f64);
@@ -249,9 +250,11 @@ pub fn wander_route(latitude: f64, longitude: f64) -> Vec<(f64, f64)> {
     while points.len() < WANDER_POINTS {
         let lingering = random.between(0.0, 1.0) < 0.2;
         let step = if lingering { random.between(3.5, 6.0) } else { random.between(8.0, 22.0) };
+        // a step longer than the radius could cross a small circle and come out the other side
+        let step = step.min(radius);
         heading += random.between(-1.0, 1.0);
         let (mut nx, mut ny) = (x + step * heading.cos(), y + step * heading.sin());
-        if nx.hypot(ny) > WANDER_RADIUS_METRES {
+        if nx.hypot(ny) > radius {
             // turn back towards the middle, off to one side so it doesn't pace a straight line
             heading = (-y).atan2(-x) + random.between(-0.8, 0.8);
             (nx, ny) = (x + step * heading.cos(), y + step * heading.sin());
@@ -560,6 +563,20 @@ impl RsdService for SimulateLocation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wandering_stays_within_its_radius_and_uses_it() {
+        for radius in [9.0, 40.0, 500.0] {
+            for _ in 0..20 {
+                let points = wander_route(37.33, -122.0, radius);
+                let far = points.iter().map(|(lat, lon)| {
+                    ((lat - 37.33) * 111_320.0).hypot((lon + 122.0) * 111_320.0 * 37.33_f64.to_radians().cos())
+                });
+                let far = far.fold(0.0, f64::max);
+                assert!(far <= radius + 0.01 && far > radius * 0.8, "{far} m out of {radius}");
+            }
+        }
+    }
 
     #[test]
     fn errors_name_their_step() {

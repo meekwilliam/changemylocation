@@ -9,16 +9,16 @@
 //!     changemylocation-cli set-up-away <udid> <ip or name>   pair for reaching the phone there over tailscale
 //!     changemylocation-cli forget-away <udid>       stop reaching it there
 //!     changemylocation-cli route <udid> <speed> <lat,lon> <lat,lon>...   move along waypoints at speed m/s
-//!     changemylocation-cli wander <udid> <lat> <lon>   walk slowly around a small area, prints speed then the points
+//!     changemylocation-cli wander <udid> <lat> <lon> [radius in metres]   walk slowly around a small area, prints speed then the points
 
 use std::process::ExitCode;
 
 use changemylocation_core::{
-    Link, Phone, WANDER_SPEED, clear_location, phones, play_route, remote, reveal_developer_mode, set_location, wander_route,
+    Link, Phone, WANDER_RADIUS_METRES, WANDER_SPEED, clear_location, phones, play_route, remote, reveal_developer_mode, set_location, wander_route,
     within_a_minute,
 };
 
-const USAGE: &str = "usage: changemylocation-cli list | set <udid> <lat> <lon> | clear <udid> | reveal-developer-mode <udid> | away | set-up-away <udid> <ip or name> | forget-away <udid> | route <udid> <speed> <lat,lon>... | wander <udid> <lat> <lon>";
+const USAGE: &str = "usage: changemylocation-cli list | set <udid> <lat> <lon> | clear <udid> | reveal-developer-mode <udid> | away | set-up-away <udid> <ip or name> | forget-away <udid> | route <udid> <speed> <lat,lon>... | wander <udid> <lat> <lon> [radius in metres]";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -56,9 +56,13 @@ async fn main() -> ExitCode {
                 _ => return usage(),
             }
         }
-        ["wander", udid, lat, lon] => match (lat.parse(), lon.parse()) {
-            (Ok(lat), Ok(lon)) => {
-                let points = wander_route(lat, lon);
+        ["wander", udid, lat, lon, radius @ ..] if radius.len() < 2 => match (
+            lat.parse(),
+            lon.parse(),
+            radius.first().map_or(Ok(WANDER_RADIUS_METRES), |r| r.parse()),
+        ) {
+            (Ok(lat), Ok(lon), Ok(radius)) if (5.0..=5000.0).contains(&radius) => {
+                let points = wander_route(lat, lon, radius);
                 let result = within_a_minute(play_route(udid, &points, WANDER_SPEED)).await;
                 if result.is_ok() {
                     // the app draws the phone moving along these

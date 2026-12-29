@@ -15,19 +15,22 @@ let phones = [];
 let selectedId = null;
 let busy = false;
 let phonesError = "";
+// phones answering over tailscale, looked up less often than the ones here
+let awayPhones = [];
 // phones whose hidden developer mode switch was already revealed this launch, and ones being tried now
 const revealed = new Set();
 const revealing = new Set();
 // the spot picked on the map for each phone, not necessarily set yet, DRAFT holds it while no phone is connected
 const picked = {};
 const DRAFT = "";
+const CONNECTED = { USB: "Connected by cable", Network: "Connected on Wi-Fi", Away: "Connected over Tailscale" };
 const icon = (name) => `<svg class="icon"><use href="#i-${name}"/></svg>`;
 const marker = L.marker([0, 0], {
   icon: L.divIcon({ className: "map-pin", html: icon("pin"), iconSize: [32, 32], iconAnchor: [16, 16] }),
 });
-// how far wander strays, the engine's WANDER_RADIUS_METRES
-const WANDER_RADIUS = 40;
-const wanderCircle = L.circle([0, 0], { radius: WANDER_RADIUS, color: "#0a7aff", weight: 1.5, fillOpacity: 0.12 });
+// how far wander strays from its spot, in metres
+let wanderRadius = 40;
+const wanderCircle = L.circle([0, 0], { radius: wanderRadius, color: "#0a7aff", weight: 1.5, fillOpacity: 0.12 });
 // each phone's blue dot, moved along its route or wander every second
 const dots = {};
 
@@ -49,7 +52,6 @@ let customSpeed = null;
 const MAX_STOPS = 8;
 // draw mode, a path drawn by hand, one list per drag or click, each carrying on from the last
 let strokes = [];
-let penDown = true;
 // the pointer position when the last point went down, null when not drawing
 let lastDrawn = null;
 const drawLine = L.polyline([], { color: "#0a7aff", weight: 6, opacity: 0.9, lineCap: "round", lineJoin: "round" });
@@ -60,6 +62,8 @@ const endStyle = (fill) => ({ radius: 8, color: "#ffffff", weight: 3, fillColor:
 const USUAL_SPEED = { walk: 1.4, drive: 13 };
 // mph where the roads use it, km/h elsewhere, and the top of the slider in that unit
 const SPEED_UNIT = navigator.language === "en-US" ? { name: "mph", factor: 2.23694, top: 200 } : { name: "km/h", factor: 3.6, top: 300 };
+// the ends of the wander radius slider
+const RADIUS_UNIT = SPEED_UNIT.name === "mph" ? { name: "ft", factor: 3.28084, low: 30, top: 1500 } : { name: "m", factor: 1, low: 10, top: 500 };
 
 const api = () => window.bridge;
 const phone = () => phones.find((p) => p.udid === selectedId);
@@ -113,7 +117,8 @@ function remaining(trip) {
 // where a phone is pretending to be right now
 function position(p) {
   const last = p.last;
-  if (!last) return pcSpot;
+  // one reached over tailscale could be anywhere
+  if (!last) return p.connection === "Away" ? null : pcSpot;
   const trip = last.trip;
   if (!trip || !trip.points?.length) return [last.lat, last.lon];
   return remaining(trip)[0];
@@ -162,7 +167,7 @@ function render() {
   const p = phone();
   $("status-text").textContent = phonesError
     ? phonesError
-    : p ? `${p.name} · ${p.connection === "USB" ? "Connected by cable" : "Connected on Wi-Fi"}` : "No iPhone found. Plug one in and tap Trust.";
+    : p ? `${p.name} · ${CONNECTED[p.connection]}` : "No iPhone found. Plug one in and tap Trust.";
 
   const spot = picked[key()];
   $("place-name").textContent = spot ? spot.name : "No location selected";
@@ -177,10 +182,15 @@ function render() {
   $("set-text").textContent = busy ? "Working…" : wandering ? "Start Wandering" : "Set Location";
   if (spot && mode !== "route" && !resting(p, spot)) marker.setLatLng([spot.lat, spot.lon]).addTo(map);
   else marker.remove();
-  if (spot && wandering) wanderCircle.setLatLng([spot.lat, spot.lon]).addTo(map);
+  $("wander-radius").hidden = !wandering;
+  const radius = wanderRadius * RADIUS_UNIT.factor;
+  $("radius").value = Math.round(1000 * Math.log(radius / RADIUS_UNIT.low) / Math.log(RADIUS_UNIT.top / RADIUS_UNIT.low));
+  $("radius-text").textContent = `${(Math.round(radius / 5) * 5).toLocaleString()} ${RADIUS_UNIT.name}`;
+  if (spot && wandering) wanderCircle.setLatLng([spot.lat, spot.lon]).setRadius(wanderRadius).addTo(map);
   else wanderCircle.remove();
   renderRoute(p);
   renderPause(p);
+  renderAway();
   moveDots();
 }
 
@@ -209,12 +219,10 @@ function renderRoute(p) {
   usePen();
   for (const b of $("modes").children) b.classList.toggle("on", b.dataset.mode === mode);
   for (const b of $("travel").children) b.classList.toggle("on", b.dataset.travel === travel);
-  for (const b of $("pen").children) b.classList.toggle("on", (b.dataset.pen === "on") === penDown);
   $("spot-view").hidden = on || drawing;
   $("route-view").hidden = !(on || drawing);
   $("route-stops").hidden = drawing;
-  $("draw-tools").hidden = !drawing;
-  $("undo").disabled = $("clear-path").disabled = !strokes.length;
+  $("draw-tools").hidden = !drawing || !strokes.length;
   renderStops();
   const shown = Math.max(1, Math.round(speed() * SPEED_UNIT.factor));
   $("speed").value = Math.round(1000 * Math.log(shown) / Math.log(SPEED_UNIT.top));
@@ -225,15 +233,13 @@ function renderRoute(p) {
   const drawn = path();
   const [infoIcon, infoText] = drawing
     ? drawn.length > 1 ? [travel, `${distanceText(pathLength(drawn))} · ${timeText(pathLength(drawn) / speed())} ${travel === "walk" ? "walking" : "driving"}`]
-      : ["draw", ""]
+      : ["draw", "Draw a path"]
     : routing ? ["route", "Finding a route…"]
     : routeProblem ? ["alert", routeProblem]
     : route ? [travel, `${distanceText(route.distance)} · ${timeText(route.distance / speed())} ${travel === "walk" ? "walking" : "driving"}`]
     : ["pin", "Click the map or search to pick each stop."];
   info.innerHTML = icon(infoIcon === "drive" ? "car" : infoIcon) + "<span></span>";
   info.lastChild.textContent = infoText;
-  // nothing to say until a path is drawn
-  info.hidden = !infoText;
   $("go").disabled = busy || !p || (drawing ? drawn.length < 2 : routing || !route);
   $("go-text").textContent = busy ? "Working…" : drawing ? "Start Path" : "Start Route";
   $("route-reset").disabled = busy || !p;
@@ -457,13 +463,13 @@ const pathLength = (pts) => pts.slice(1).reduce((sum, pt, i) => sum + metres(pts
 
 // while drawing, drags draw instead of moving the map
 function usePen() {
-  const on = mode === "draw" && penDown;
+  const on = mode === "draw";
   for (const h of [map.dragging, map.doubleClickZoom, map.boxZoom]) on ? h.disable() : h.enable();
   map.getContainer().classList.toggle("drawing", on);
 }
 
 map.on("mousedown", (e) => {
-  if (mode !== "draw" || !penDown || e.originalEvent.button !== 0) return;
+  if (mode !== "draw" || e.originalEvent.button !== 0) return;
   const { lat, lng } = e.latlng.wrap();
   strokes.push([[lat, lng]]);
   lastDrawn = e.containerPoint;
@@ -484,6 +490,41 @@ document.addEventListener("mouseup", () => {
   strokes[strokes.length - 1] = smoothed(strokes[strokes.length - 1]);
   render();
 });
+
+// two fingers on a touchpad move the map while drawing, a mouse wheel and a pinch still zoom, the browser sends all three
+// as wheel events, a wheel turns in steps of 120 and a pinch comes with ctrl held
+let wheelMoves = false;
+let lastWheel = 0;
+map.getContainer().addEventListener("wheel", (e) => {
+  if (mode !== "draw" || e.ctrlKey) return;
+  // the first event decides for the whole swipe, a later one can land on 120 by chance
+  if (e.timeStamp - lastWheel > 200) wheelMoves = e.deltaMode === 0 && (e.deltaX !== 0 || e.wheelDeltaY % 120 !== 0);
+  lastWheel = e.timeStamp;
+  if (!wheelMoves) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  map.panBy([e.deltaX, e.deltaY], { animate: false });
+}, { capture: true, passive: false });
+
+// a mouse has no second finger, so its right or middle button drags the map while drawing
+let grabbed = null;
+let grabMoved = false;
+map.getContainer().addEventListener("mousedown", (e) => {
+  grabMoved = false;
+  if (mode !== "draw" || e.button === 0) return;
+  // the middle button would start the browser's own scrolling
+  e.preventDefault();
+  grabbed = { x: e.clientX, y: e.clientY };
+});
+document.addEventListener("mousemove", (e) => {
+  if (!grabbed) return;
+  const [x, y] = [grabbed.x - e.clientX, grabbed.y - e.clientY];
+  if (!grabMoved && Math.hypot(x, y) < 4) return;
+  grabMoved = true;
+  grabbed = { x: e.clientX, y: e.clientY };
+  map.panBy([x, y], { animate: false });
+});
+document.addEventListener("mouseup", () => { grabbed = null; });
 
 // rounds off the corners of a hand-drawn stroke so the phone glides along it, the ends stay put
 // chaikin's corner cutting, two passes is smooth without drifting far from what was drawn
@@ -534,12 +575,17 @@ function goTo(lat, lon, name, subtitle) {
   return pick(lat, lon, name, subtitle);
 }
 
+// the whole circle wander stays in, with some map around it
+function showCircle(lat, lon) {
+  map.flyTo([lat, lon], Math.min(18, map.getBoundsZoom(L.latLng(lat, lon).toBounds(wanderRadius * 3))));
+}
+
 async function pick(lat, lon, name, subtitle) {
   // searching while drawing only moves the map there, the path is drawn by hand
   if (mode === "draw") return;
   if (mode === "route") return pickStop(lat, lon, name, subtitle);
   // close enough in to see the small area it wanders
-  if (mode === "wander" && map.getZoom() < 16) map.flyTo([lat, lon], 17);
+  if (mode === "wander" && map.getZoom() < 16) showCircle(lat, lon);
   const k = key();
   const spot = { lat, lon, name: name || "Dropped pin", subtitle: subtitle || "" };
   picked[k] = spot;
@@ -555,12 +601,19 @@ async function pick(lat, lon, name, subtitle) {
 
 async function refresh() {
   const found = await api().phones();
-  if (found.error) {
+  // without apple's device service a phone can still answer over tailscale
+  if (found.error && !awayPhones.length) {
     phonesError = found.error;
     phones = [];
   } else {
     phonesError = "";
-    phones = found;
+    const here = found.error ? [] : found;
+    // the away list can be older than the last set or reset
+    if (awayPhones.length) {
+      const spots = await api().spots();
+      for (const a of awayPhones) a.last = spots[a.udid] ?? null;
+    }
+    phones = [...here, ...awayPhones.filter((a) => !here.some((p) => p.udid === a.udid))];
     for (const p of phones) {
       if (p.last) p.last.lon = L.latLng(p.last.lat, p.last.lon).wrap().lng;
       // a remembered spot is ready to set again in one click, like after the iphone restarted
@@ -599,6 +652,7 @@ function hideMenu() { menu.hidden = true; }
 
 map.on("contextmenu", (e) => {
   e.originalEvent.preventDefault();
+  if (grabMoved) return;
   menuAt = e.latlng.wrap();
   const noPhone = busy || !phone();
   for (const action of ["set", "wander", "reset"]) menu.querySelector(`[data-action="${action}"]`).disabled = noPhone;
@@ -686,7 +740,7 @@ async function setLocation() {
 
 async function wanderAround() {
   const p = phone(), spot = p && picked[p.udid];
-  if (spot && await act(() => api().wander(p.udid, spot.lat, spot.lon, spot.name))) askForStarOnce();
+  if (spot && await act(() => api().wander(p.udid, spot.lat, spot.lon, wanderRadius, spot.name))) askForStarOnce();
 }
 
 // apple's route has no pause, so the phone is held where its dot is and the rest is kept for later
@@ -708,24 +762,79 @@ function askForStarOnce() {
 $("star-go").onclick = () => { $("star").hidden = true; api().open("https://github.com/meekwilliam/changemylocation/"); };
 $("star-later").onclick = () => { $("star").hidden = true; };
 
+// setting a phone up to be reached over tailscale, once, while it's here
+let settingUp = false;
+
+function renderAway() {
+  const p = phone(), ready = !!p?.awayAddress;
+  $("away-none").hidden = !!p;
+  $("away-ready").hidden = !ready;
+  $("away-form").hidden = !p || ready;
+  $("away-remove").hidden = !ready;
+  $("away-go").hidden = !p || ready;
+  $("away-go").disabled = settingUp || busy || !$("away-address").value.trim();
+  $("away-go").textContent = settingUp ? "Pairing…" : "Set Up";
+  if (!p) return;
+  $("away-where").textContent = `${p.name} is set up at ${p.awayAddress}`;
+  $("away-name").textContent = p.name;
+}
+
+function awayNote(text, problem) {
+  $("away-note").textContent = text;
+  $("away-note").classList.toggle("problem", problem);
+}
+
+async function refreshAway() {
+  awayPhones = await api().away_phones();
+}
+
+$("settings").onclick = () => { awayNote("", false); $("away").hidden = false; renderAway(); };
+$("away-done").onclick = () => { $("away").hidden = true; };
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") $("away").hidden = true; });
+$("away-get").onclick = () => api().open("https://tailscale.com/download");
+$("away-address").oninput = renderAway;
+$("away-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const p = phone(), address = $("away-address").value.trim();
+  if (!p || !address || settingUp || busy) return;
+  settingUp = busy = true;
+  awayNote("Pairing. Keep the iPhone unlocked.", false);
+  render();
+  const r = await api().set_up_away(p.udid, address);
+  settingUp = busy = false;
+  awayNote(r.ok ? "" : r.message, !r.ok);
+  if (r.ok) $("away-address").value = "";
+  await refreshAway();
+  await refresh();
+};
+$("away-remove").onclick = async () => {
+  const p = phone();
+  if (!p) return;
+  const r = await api().forget_away(p.udid);
+  if (!r.ok) showMessage(r.message, false);
+  await refreshAway();
+  await refresh();
+};
+
 async function resetLocation() {
   const p = phone();
   if (!p) return;
   await act(() => api().clear(p.udid));
-  if (!phone()?.last && pcSpot) map.flyTo(pcSpot, 16);
+  if (!phone()?.last && phone()?.connection !== "Away" && pcSpot) map.flyTo(pcSpot, 16);
 }
 
 $("set").onclick = () => (mode === "wander" ? wanderAround() : setLocation());
 $("reset").onclick = resetLocation;
 $("go").onclick = () => (mode === "draw" ? startPath() : startRoute());
-$("pen").onclick = (e) => {
-  const b = e.target.closest("button");
-  if (!b) return;
-  penDown = b.dataset.pen === "on";
-  usePen();
-  render();
-};
-$("undo").onclick = () => { strokes.pop(); render(); };
+const undo = () => { strokes.pop(); render(); };
+$("undo").onclick = undo;
+document.addEventListener("keydown", (e) => {
+  if (mode !== "draw" || !strokes.length || lastDrawn || !(e.ctrlKey || e.metaKey) || e.shiftKey || e.key.toLowerCase() !== "z") return;
+  // typing in the search box has its own undo
+  if (e.target.matches("input:not([type=range])") && e.target.value) return;
+  e.preventDefault();
+  undo();
+});
 $("clear-path").onclick = () => { strokes = []; render(); };
 $("route-reset").onclick = resetLocation;
 $("pause").onclick = pauseOrResume;
@@ -736,6 +845,13 @@ $("speed").oninput = (e) => {
   customSpeed = shown / SPEED_UNIT.factor;
   render();
 };
+$("radius").oninput = (e) => {
+  const shown = RADIUS_UNIT.low * (RADIUS_UNIT.top / RADIUS_UNIT.low) ** (e.target.value / 1000);
+  const step = shown < 100 ? 5 : 10;
+  wanderRadius = Math.round(shown / step) * step / RADIUS_UNIT.factor;
+  render();
+};
+$("radius").onchange = () => { const spot = picked[key()]; if (spot) showCircle(spot.lat, spot.lon); };
 $("speed-auto").onclick = () => { customSpeed = null; render(); };
 $("modes").onclick = (e) => { const m = e.target.closest("button")?.dataset.mode; if (m) setMode(m); };
 $("travel").onclick = (e) => {
@@ -768,5 +884,10 @@ async function checkForUpdate() {
 
 checkForUpdate();
 refresh();
+// one at a time, a phone that's off takes seconds to give up on
+(async function lookAway() {
+  await refreshAway().catch(() => {});
+  setTimeout(lookAway, 20000);
+})();
 setInterval(() => { if (!busy) refresh(); }, 5000);
 setInterval(moveDots, 1000);

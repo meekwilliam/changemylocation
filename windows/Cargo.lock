@@ -427,13 +427,14 @@ dependencies = [
  "plist",
  "ring",
  "serde",
+ "socket2",
  "tokio",
  "tracing-subscriber",
 ]
 
 [[package]]
 name = "changemylocation-windows"
-version = "2.4.2"
+version = "2.5.0"
 dependencies = [
  "base64 0.22.1",
  "changemylocation-core",

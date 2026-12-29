@@ -71,9 +71,9 @@ fn save(udid: &str, saved: &Saved) -> Result<()> {
     Ok(std::fs::rename(unfinished, path(udid))?)
 }
 
-/// whether the phone was set up to be reached away from home
-pub fn is_set_up(udid: &str) -> bool {
-    path(udid).exists()
+/// where the phone was set up to be reached away from home, none if it wasn't
+pub fn address(udid: &str) -> Option<String> {
+    load(udid).map(|saved| saved.address)
 }
 
 /// stops reaching the phone away from home and deletes its key, the phone still lists this computer until it's
@@ -137,8 +137,115 @@ async fn announced_port(alt_irk: &[u8]) -> Option<u16> {
     port_in(&String::from_utf8_lossy(&text), |id, tag| idevice::remote_pairing::PeerDevice::validate_auth_tag(alt_irk, id, tag))
 }
 
+/// windows has no dns-sd, so ask the network directly, answers come straight back to the port we asked from, which
+/// windows' firewall lets through
+#[cfg(any(test, not(target_os = "macos")))]
+async fn asked_port(ours: impl Fn(&str, &str) -> bool) -> Option<u16> {
+    let socket = question_socket()?;
+    let mut answer = [0; 9000];
+    // a dozing phone can miss the first one
+    for _ in 0..3 {
+        // a standard question for who offers the service, PTR records in class IN
+        let mut question = vec![0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        question.extend_from_slice(b"\x0e_remotepairing\x04_tcp\x05local\0\0\x0c\0\x01");
+        socket.send_to(&question, "224.0.0.251:5353").await.ok()?;
+        let until = tokio::time::Instant::now() + Duration::from_secs(1);
+        while let Ok(got) = tokio::time::timeout_at(until, socket.recv_from(&mut answer)).await {
+            // windows reports unrelated network errors here, keep listening
+            let Ok((length, _)) = got else { continue };
+            if let Some(port) = port_in_answer(&answer[..length], &ours) {
+                return Some(port);
+            }
+        }
+    }
+    None
+}
+
+/// asks on the network this computer reaches the internet through, windows may pick tailscale's otherwise
+#[cfg(any(test, not(target_os = "macos")))]
+fn question_socket() -> Option<tokio::net::UdpSocket> {
+    use std::net::{Ipv4Addr, UdpSocket};
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    // connecting a udp socket sends nothing, it only picks the network
+    let way_out = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).and_then(|s| {
+        s.connect("1.1.1.1:53")?;
+        s.local_addr()
+    });
+    if let Ok(SocketAddr::V4(here)) = way_out {
+        let _ = socket2::SockRef::from(&socket).set_multicast_if_v4(here.ip());
+    }
+    socket.set_nonblocking(true).ok()?;
+    tokio::net::UdpSocket::from_std(socket).ok()
+}
+
 #[cfg(not(target_os = "macos"))]
-async fn announced_port(_: &[u8]) -> Option<u16> {
+async fn announced_port(alt_irk: &[u8]) -> Option<u16> {
+    asked_port(|id, tag| idevice::remote_pairing::PeerDevice::validate_auth_tag(alt_irk, id, tag)).await
+}
+
+/// picks our phone's port out of a dns answer, anyone on the network can send one, so nothing in it is trusted to
+/// be well formed
+#[cfg(any(test, not(target_os = "macos")))]
+fn port_in_answer(packet: &[u8], ours: impl Fn(&str, &str) -> bool) -> Option<u16> {
+    let number = |at: usize| Some(u16::from_be_bytes(packet.get(at..at + 2)?.try_into().ok()?));
+    let mut at = 12;
+    for _ in 0..number(4)? {
+        at = dns_name(packet, at)?.1 + 4;
+    }
+    let (mut ports, mut found) = (Vec::new(), None);
+    for _ in 0..u32::from(number(6)?) + u32::from(number(8)?) + u32::from(number(10)?) {
+        let (name, fields) = dns_name(packet, at)?;
+        let start = fields + 10;
+        at = start + usize::from(number(fields + 8)?);
+        let mut data = packet.get(start..at)?;
+        match number(fields)? {
+            // SRV, priority and weight come before the port
+            33 => ports.push((name, number(start + 4)?)),
+            // TXT, strings with their length in front
+            16 => {
+                let (mut id, mut tag) = (None, None);
+                while let Some((&length, rest)) = data.split_first() {
+                    let Some((text, rest)) = rest.split_at_checked(length.into()) else { break };
+                    let text = String::from_utf8_lossy(text).into_owned();
+                    if let Some(v) = text.strip_prefix("identifier=") {
+                        id = Some(v.to_string());
+                    } else if let Some(v) = text.strip_prefix("authTag=") {
+                        tag = Some(v.to_string());
+                    }
+                    data = rest;
+                }
+                if id.zip(tag).is_some_and(|(id, tag)| ours(&id, &tag)) {
+                    found = Some(name);
+                }
+            }
+            _ => {}
+        }
+    }
+    let found = found?;
+    ports.into_iter().find(|(name, _)| *name == found).map(|(_, port)| port)
+}
+
+/// a name in a dns packet and where it ends, names can point back at earlier ones
+#[cfg(any(test, not(target_os = "macos")))]
+fn dns_name(packet: &[u8], mut at: usize) -> Option<(Vec<u8>, usize)> {
+    let (mut name, mut end) = (Vec::new(), None);
+    // a bad packet could point in circles
+    for _ in 0..128 {
+        let length = *packet.get(at)?;
+        match length {
+            0 => return Some((name, end.unwrap_or(at + 1))),
+            0xc0.. => {
+                end.get_or_insert(at + 2);
+                at = usize::from(length & 0x3f) << 8 | usize::from(*packet.get(at + 1)?);
+            }
+            _ => {
+                let next = at + 1 + usize::from(length);
+                name.extend(packet.get(at + 1..next)?.to_ascii_lowercase());
+                name.push(b'.');
+                at = next;
+            }
+        }
+    }
     None
 }
 
@@ -281,5 +388,55 @@ BBBB._remotepairing._tcp TXT     "identifier=BBBB" "authTag=two" "ver=26"
 "#;
         assert_eq!(port_in(zone, |id, tag| id == "BBBB" && tag == "two"), Some(55744));
         assert_eq!(port_in(zone, |_, _| false), None);
+    }
+
+    /// two phones in one answer, named by pointing back at the question like real ones
+    fn answer() -> Vec<u8> {
+        let mut p = vec![0, 1, 0x84, 0, 0, 1, 0, 0, 0, 0, 0, 4];
+        p.extend(b"\x0e_remotepairing\x04_tcp\x05local\0\0\x0c\0\x01");
+        for (id, tag, port) in [("AAAA", "one", 49152_u16), ("BBBB", "two", 55744)] {
+            let name = [b"\x04", id.as_bytes(), b"\xc0\x0c"].concat();
+            let srv = [&[0; 4][..], &port.to_be_bytes(), b"\x04mine\0"].concat();
+            let txt: Vec<u8> = [format!("identifier={id}"), format!("authTag={tag}")]
+                .iter()
+                .flat_map(|t| [&[t.len() as u8], t.as_bytes()].concat())
+                .collect();
+            for (kind, data) in [(33, srv), (16, txt)] {
+                p.extend(&name);
+                p.extend([0, kind, 0x80, 1, 0, 0, 0, 10, 0, data.len() as u8]);
+                p.extend(data);
+            }
+        }
+        p
+    }
+
+    #[test]
+    fn finds_the_right_phones_port_without_dns_sd() {
+        assert_eq!(port_in_answer(&answer(), |id, tag| id == "BBBB" && tag == "two"), Some(55744));
+        assert_eq!(port_in_answer(&answer(), |_, _| false), None);
+    }
+
+    #[test]
+    fn survives_broken_answers() {
+        let whole = answer();
+        for end in 0..whole.len() {
+            port_in_answer(&whole[..end], |_, _| true);
+        }
+        for at in 0..whole.len() {
+            for byte in [0, 1, 0x3f, 0xc0, 0xff] {
+                let mut bad = whole.clone();
+                bad[at] = byte;
+                port_in_answer(&bad, |_, _| true);
+            }
+        }
+        // a name pointing at itself
+        assert_eq!(dns_name(&[0xc0, 0], 0), None);
+    }
+
+    /// needs an iphone on this wi-fi
+    #[tokio::test]
+    #[ignore]
+    async fn an_iphone_here_answers() {
+        assert!(asked_port(|_, _| true).await.is_some());
     }
 }

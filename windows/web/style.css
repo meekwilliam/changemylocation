@@ -200,14 +200,13 @@ button:disabled { opacity: 0.4; cursor: default; }
 #travel { margin: 12px 0 0; }
 #draw-tools { display: flex; align-items: center; gap: 8px; }
 #draw-tools[hidden] { display: none; }
-#pen { flex: 1; margin: 0; }
 .round.small { width: 34px; height: 34px; }
 .round.small .icon { width: 16px; height: 16px; }
 .round:disabled { opacity: 0.45; cursor: default; }
 #map.drawing { cursor: crosshair; }
-#route-info { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 13px; margin-top: 12px; min-height: 18px; }
+#info-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 12px; min-height: 34px; }
+#route-info { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 13px; }
 #route-info.problem { color: var(--warn); }
-#route-info[hidden] { display: none; }
 
 #menu {
   position: fixed; z-index: 2000; min-width: 220px; padding: 6px; border-radius: 14px; background: var(--glass-strong);
@@ -282,17 +281,20 @@ button:disabled { opacity: 0.4; cursor: default; }
 }
 
 /* a slider from a slow walk to a fast drive */
-#speed-row { display: flex; align-items: center; gap: 10px; margin-top: 12px; }
-#speed { flex: 1; min-width: 0; accent-color: var(--accent); }
-#speed-text { min-width: 62px; text-align: right; font-weight: 600; font-size: 13px; font-variant-numeric: tabular-nums; }
+.slider-row { display: flex; align-items: center; gap: 10px; margin-top: 12px; }
+#wander-radius { margin-top: 14px; color: var(--muted); font-size: 13px; }
+#wander-radius[hidden] { display: none; }
+#wander-radius .slider-row { margin-top: 6px; }
+#speed, #radius { flex: 1; min-width: 0; accent-color: var(--accent); }
+#speed-text, #radius-text { color: var(--text); min-width: 62px; text-align: right; font-weight: 600; font-size: 13px; font-variant-numeric: tabular-nums; }
 #speed-auto { border: 0; background: none; padding: 0; color: var(--accent); font-size: 12px; font-weight: 600; cursor: pointer; }
 #speed-auto.off { visibility: hidden; }
 .round.pause[hidden] { display: none; }
 
 /* asks for a star once, after the first location change that worked */
-#star { position: fixed; inset: 0; z-index: 3000; display: grid; place-items: center; background: rgba(0, 0, 0, 0.25); }
-#star[hidden] { display: none; }
-#star .dialog {
+.over { position: fixed; inset: 0; z-index: 3000; display: grid; place-items: center; background: rgba(0, 0, 0, 0.25); }
+.over[hidden] { display: none; }
+.over .dialog {
   width: min(360px, calc(100% - 36px)); padding: 26px 24px 20px; border-radius: 28px; text-align: center;
   background: var(--glass-strong); animation: notice-in 0.35s cubic-bezier(0.2, 0.9, 0.3, 1.2);
 }
@@ -301,14 +303,36 @@ button:disabled { opacity: 0.4; cursor: default; }
   background: linear-gradient(180deg, #ffc940, #f5a524); color: #fff;
 }
 .star-badge .icon { width: 28px; height: 28px; stroke: none; }
-#star h2 { margin: 0 0 6px; font-size: 18px; }
-#star p { margin: 0; color: var(--muted); font-size: 13px; }
-#star .buttons { margin-top: 20px; }
+.over h2 { margin: 0 0 6px; font-size: 18px; }
+.over p { margin: 0; color: var(--muted); font-size: 13px; }
+.over .buttons { margin-top: 20px; }
 .secondary {
   flex: 1; height: 46px; border: 1px solid var(--edge); border-radius: 999px; background: var(--track);
   font-size: 15px; font-weight: 600; cursor: pointer;
 }
 .secondary:hover { background: var(--hover); }
+
+/* tucked in the corner, few people need it */
+#settings {
+  position: fixed; top: 18px; right: 18px; z-index: 1001; width: 36px; height: 36px; color: var(--muted);
+  background: var(--glass); -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur); box-shadow: var(--shadow-small);
+}
+#settings .icon { width: 16px; height: 16px; stroke-width: 2; }
+#tabs { margin-right: 48px; }
+#away .dialog { width: min(420px, calc(100% - 36px)); text-align: left; }
+#away [hidden] { display: none; }
+#away p + p { margin-top: 8px; }
+#away b { color: var(--text); }
+#away ol { margin: 12px 0; padding-left: 20px; font-size: 13px; }
+#away li { margin: 4px 0; }
+#away-get { border: 0; padding: 0; background: none; color: var(--accent); font-weight: 600; cursor: pointer; }
+#away-address {
+  width: 100%; height: 38px; padding: 0 14px; border: 1px solid var(--hairline); border-radius: 12px; outline: none;
+  background: var(--track); color: var(--text); font: inherit;
+}
+#away-address:focus { border-color: var(--accent); }
+#away-note { min-height: 18px; margin-top: 8px; }
+#away-note.problem { color: var(--warn); }
 
 /* typing a place straight into a route stop */
 div.end { cursor: text; }
