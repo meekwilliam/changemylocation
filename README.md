@@ -38,7 +38,7 @@
 - **Holds the location without staying connected.** The iPhone runs the simulation itself, you can unplug it, lock it, and take it off Wi-Fi.
 - **Routes.** Pick a start and a destination, add up to six stops, and the iPhone travels there along real roads, walking or driving.
 - **Draw your own path.** Sketch any line on the map and the iPhone follows it, down a trail, around a park, or anywhere a route won't go.
-- **Wander.** The iPhone slowly walks around a spot, staying within about 40 m, for hours.
+- **Wander.** The iPhone slowly walks around a spot for hours, staying within a radius you pick.
 - **Speed and pause.** Set routes and drawn paths from a slow walk to a fast drive, and pause or resume any movement.
 - **No jailbreak, and nothing to install on the iPhone.**
 - **iOS 17 and later**, including iOS 18, iOS 26 and iOS 27.
