@@ -30,6 +30,19 @@ jobs:
       - name: Build changemylocation.exe
         run: cargo build --release
 
+      # it once built fine and closed as it opened, its page asks for iphones right away and there are none here, so
+      # that line in the log means the window and the engine both work
+      - name: Make sure it opens
+        shell: pwsh
+        run: |
+          $app = Start-Process target\release\changemylocation.exe -PassThru
+          $null = $app.Handle
+          if ($app.WaitForExit(30000)) { throw "it closed by itself, exit code $($app.ExitCode)" }
+          Stop-Process -Id $app.Id
+          $log = "$env:APPDATA\changemylocation\changemylocation.log"
+          Get-Content $log
+          if (-not (Select-String -Path $log -Pattern "listing phones failed" -Quiet)) { throw "its page never loaded" }
+
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-about

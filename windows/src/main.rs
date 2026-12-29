@@ -42,9 +42,11 @@ struct Update {
     url: String,
 }
 
+// tauri builds every command's future on the main thread, and windows gives that 1 mb, so the engine's big ones are
+// boxed here and below, 2.5.0 first overflowed it and closed as it opened
 #[tauri::command]
 async fn phones() -> Value {
-    match engine::phones().await {
+    match Box::pin(engine::phones()).await {
         Ok(found) => listed(&found),
         Err(e) => {
             log(&format!("listing phones failed: {e}"));
@@ -56,7 +58,7 @@ async fn phones() -> Value {
 /// the set-up phones answering over tailscale, apart from the ones here since one that's off takes seconds to give up on
 #[tauri::command]
 async fn away_phones() -> Value {
-    listed(&engine::remote::phones().await)
+    listed(&Box::pin(engine::remote::phones()).await)
 }
 
 fn listed(phones: &[Phone]) -> Value {
@@ -89,7 +91,7 @@ fn spots() -> Value {
 /// pairs for reaching the phone at its tailscale address
 #[tauri::command]
 async fn set_up_away(udid: String, address: String) -> Reply {
-    match within_a_minute(engine::remote::set_up(&udid, &address)).await {
+    match within_a_minute(Box::pin(engine::remote::set_up(&udid, &address))).await {
         Ok(()) => {
             log(&format!("[{}] set up over tailscale", short(&udid)));
             Reply { ok: true, message: "Ready to use away from home".into() }
@@ -112,7 +114,7 @@ async fn forget_away(udid: String) -> Reply {
 #[tauri::command]
 async fn set(udid: String, lat: f64, lon: f64, name: Option<String>) -> Reply {
     log(&format!("[{}] Set Location pressed ({lat:.5}, {lon:.5})", short(&udid)));
-    match within_a_minute(engine::set_location(&udid, lat, lon)).await {
+    match within_a_minute(Box::pin(engine::set_location(&udid, lat, lon))).await {
         Ok(()) => {
             edit_state(|state| {
                 state.insert(udid, json!({ "lat": lat, "lon": lon, "name": name.unwrap_or_default() }));
@@ -129,7 +131,7 @@ async fn set(udid: String, lat: f64, lon: f64, name: Option<String>) -> Reply {
 #[tauri::command]
 async fn clear(udid: String) -> Reply {
     log(&format!("[{}] Reset pressed", short(&udid)));
-    match within_a_minute(engine::clear_location(&udid)).await {
+    match within_a_minute(Box::pin(engine::clear_location(&udid))).await {
         Ok(()) => {
             edit_state(|state| {
                 state.remove(&udid);
@@ -176,7 +178,7 @@ async fn plan_route(stops: Vec<[f64; 2]>, travel: String) -> Result<Route, Strin
 async fn start_route(udid: String, points: Vec<[f64; 2]>, speed: f64, name: Option<String>) -> Reply {
     log(&format!("[{}] Start Route pressed ({} points, {speed:.1} m/s)", short(&udid), points.len()));
     let waypoints: Vec<(f64, f64)> = points.iter().map(|p| (p[0], p[1])).collect();
-    match within_a_minute(engine::play_route(&udid, &waypoints, speed)).await {
+    match within_a_minute(Box::pin(engine::play_route(&udid, &waypoints, speed))).await {
         Ok(()) => {
             let [lat, lon] = points[points.len() - 1];
             let trip = json!({ "points": points, "speed": speed, "start": now_ms() });
@@ -197,7 +199,7 @@ async fn start_route(udid: String, points: Vec<[f64; 2]>, speed: f64, name: Opti
 async fn wander(udid: String, lat: f64, lon: f64, radius: f64, name: Option<String>) -> Reply {
     log(&format!("[{}] Wander pressed ({lat:.5}, {lon:.5}), {radius:.0} m", short(&udid)));
     let points = engine::wander_route(lat, lon, radius.clamp(5.0, 5000.0));
-    match within_a_minute(engine::play_route(&udid, &points, engine::WANDER_SPEED)).await {
+    match within_a_minute(Box::pin(engine::play_route(&udid, &points, engine::WANDER_SPEED))).await {
         Ok(()) => {
             let points: Vec<[f64; 2]> = points.iter().map(|&(a, b)| [a, b]).collect();
             let trip = json!({ "points": points, "speed": engine::WANDER_SPEED, "start": now_ms() });
@@ -225,7 +227,7 @@ async fn pause(udid: String, points: Vec<[f64; 2]>) -> Reply {
         return Reply { ok: false, message: "The iPhone isn't moving".into() };
     };
     log(&format!("[{}] Pause pressed ({lat:.5}, {lon:.5})", short(&udid)));
-    match within_a_minute(engine::set_location(&udid, lat, lon)).await {
+    match within_a_minute(Box::pin(engine::set_location(&udid, lat, lon))).await {
         Ok(()) => {
             // the spot it rests on once it's done, the destination or the middle of the wander
             let paused = json!({ "points": points, "speed": speed, "lat": last["lat"], "lon": last["lon"] });
@@ -256,7 +258,7 @@ async fn resume(udid: String) -> Reply {
     };
     log(&format!("[{}] Resume pressed ({} points left)", short(&udid), points.len()));
     let waypoints: Vec<(f64, f64)> = points.iter().map(|p| (p[0], p[1])).collect();
-    match within_a_minute(engine::play_route(&udid, &waypoints, speed)).await {
+    match within_a_minute(Box::pin(engine::play_route(&udid, &waypoints, speed))).await {
         Ok(()) => {
             let trip = json!({ "points": points, "speed": speed, "start": now_ms() });
             let rest = json!({ "lat": paused["lat"], "lon": paused["lon"], "name": last["name"], "trip": trip });
@@ -278,7 +280,7 @@ fn now_ms() -> u128 {
 
 #[tauri::command]
 async fn reveal_developer_mode(udid: String) -> bool {
-    let shown = within_a_minute(engine::reveal_developer_mode(&udid)).await.is_ok();
+    let shown = within_a_minute(Box::pin(engine::reveal_developer_mode(&udid))).await.is_ok();
     if shown {
         log(&format!("[{}] revealed the Developer Mode switch", short(&udid)));
     }
@@ -375,7 +377,7 @@ fn request(url: &str) -> HttpRequest {
 }
 
 async fn get_json(url: &str) -> Option<Value> {
-    let response = request(url).send().await.ok()?;
+    let response = Box::pin(request(url).send()).await.ok()?;
     if response.status != 200 {
         return None;
     }
@@ -383,7 +385,7 @@ async fn get_json(url: &str) -> Option<Value> {
 }
 
 async fn download(url: &str) -> Result<Vec<u8>, String> {
-    let response = request(url).send().await.map_err(|e| format!("Couldn't download the update: {e}"))?;
+    let response = Box::pin(request(url).send()).await.map_err(|e| format!("Couldn't download the update: {e}"))?;
     if response.status != 200 {
         return Err(format!("Couldn't download the update (HTTP {}).", response.status));
     }
